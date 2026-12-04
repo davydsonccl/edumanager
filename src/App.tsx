@@ -7610,6 +7610,12 @@ const RedesAdmin = ({ redes, onChange }: { redes: any[]; onChange: () => void })
       setUsuarios((await api.get(`/redes/${redeId}/usuarios`)).data);
     } catch (e: any) { alert(e.response?.data?.error || 'Erro ao criar usuário'); }
   };
+  const renomear = async (r: any) => {
+    const nome = prompt('Novo nome da rede:', r.nome);
+    if (!nome || !nome.trim() || nome.trim() === r.nome) return;
+    try { await api.put(`/redes/${r.id}`, { ...r, nome: nome.trim() }); onChange(); }
+    catch (e: any) { alert(e.response?.data?.error || 'Erro ao renomear a rede'); }
+  };
   const alternarStatus = async (redeId: number, u: any) => {
     await api.put(`/redes/${redeId}/usuarios/${u.id}`, { status: u.status === 'ativo' ? 'inativo' : 'ativo' });
     setUsuarios((await api.get(`/redes/${redeId}/usuarios`)).data);
@@ -7631,7 +7637,9 @@ const RedesAdmin = ({ redes, onChange }: { redes: any[]; onChange: () => void })
         {redes.map(r => (
           <div key={r.id} className="py-3">
             <button onClick={() => abrir(r.id)} className="w-full flex justify-between items-center text-left">
-              <span className="font-bold text-slate-800">{r.nome}</span>
+              <span className="font-bold text-slate-800 flex items-center gap-2">{r.nome}
+                <span role="button" title="Renomear rede" onClick={e => { e.stopPropagation(); renomear(r); }} className="p-1 rounded-lg text-indigo-600 hover:bg-indigo-50"><Edit size={14} /></span>
+              </span>
               <span className="text-sm text-slate-500">{r.escolas} escola(s) · usuários da secretaria <ChevronRight size={14} className={cn("inline transition-transform", aberta === r.id && "rotate-90")} /></span>
             </button>
             {aberta === r.id && (
@@ -7643,8 +7651,9 @@ const RedesAdmin = ({ redes, onChange }: { redes: any[]; onChange: () => void })
                   </div>
                 ))}
                 {usuarios.length === 0 && <div className="text-sm text-slate-400">Nenhum usuário da secretaria nesta rede.</div>}
-                <div className="grid grid-cols-1 md:grid-cols-4 gap-2 pt-2">
-                  <input placeholder="Nome" value={novoUsuario.nome || ''} onChange={e => setNovoUsuario({ ...novoUsuario, nome: e.target.value })} className="px-3 py-2 rounded-xl border border-slate-200" />
+                <div className="text-xs font-bold uppercase text-slate-500 pt-2">Novo usuário da secretaria desta rede (login de acesso)</div>
+                <div className="grid grid-cols-1 md:grid-cols-4 gap-2">
+                  <input placeholder="Nome da pessoa" value={novoUsuario.nome || ''} onChange={e => setNovoUsuario({ ...novoUsuario, nome: e.target.value })} className="px-3 py-2 rounded-xl border border-slate-200" />
                   <input placeholder="E-mail" type="email" value={novoUsuario.email || ''} onChange={e => setNovoUsuario({ ...novoUsuario, email: e.target.value })} className="px-3 py-2 rounded-xl border border-slate-200" />
                   <input placeholder="Senha inicial (8+)" type="password" value={novoUsuario.senha || ''} onChange={e => setNovoUsuario({ ...novoUsuario, senha: e.target.value })} className="px-3 py-2 rounded-xl border border-slate-200" />
                   <button onClick={() => criarUsuario(r.id)} className="px-3 py-2 rounded-xl bg-indigo-600 text-white font-bold">Criar usuário</button>
