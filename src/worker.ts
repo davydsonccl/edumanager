@@ -8,6 +8,7 @@ import nodemailer from 'nodemailer';
 // Nunca coloque chaves no código: o repositório é público.
 type Env = {
   DB: any;
+  ASSETS?: { fetch: (req: Request) => Promise<Response> }; // arquivos do front (dist)
   JWT_SECRET?: string;          // obrigatório, mínimo 32 caracteres
   INIT_DB_TOKEN?: string;       // necessário para chamar /api/init-db sem ser super admin
   SMTP_ENC_KEY?: string;        // chave para criptografar a senha SMTP das escolas
@@ -218,6 +219,14 @@ const toInt = (val: any) => {
   const parsed = parseInt(val);
   return isNaN(parsed) ? null : parsed;
 };
+
+// Fora de /api, entrega o front: ao atualizar /escolas, /alunos etc. volta o index.html do React
+app.notFound((c) => {
+  if (!c.req.path.startsWith('/api/') && c.env?.ASSETS && ['GET', 'HEAD'].includes(c.req.method)) {
+    return c.env.ASSETS.fetch(c.req.raw);
+  }
+  return c.json({ error: 'Não encontrado' }, 404);
+});
 
 app.onError((err, c) => {
   if (err instanceof HttpError) {

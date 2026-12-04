@@ -5,6 +5,9 @@ main = "src/worker.ts"
 
 [assets]
 directory = "dist"
+binding = "ASSETS"
+# Rotas do React (/escolas, /alunos...) abrem o index.html ao atualizar a página
+not_found_handling = "single-page-application"
 
 [[d1_databases]]
 binding = "DB"
