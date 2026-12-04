@@ -1,20 +1,27 @@
-<div align="center">
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
-</div>
+# EduManager
 
-# Run and deploy your AI Studio app
+Sistema de secretaria escolar para uma rede de escolas independentes (multi-escola), rodando em Cloudflare Workers + D1.
 
-This contains everything you need to run your app locally.
+## Configuração obrigatória de segurança
 
-View your app in AI Studio: https://ai.studio/apps/a2b87e50-f0cc-48b6-acbf-bf7294a81029
+O Worker não sobe sem `JWT_SECRET`. Configure os segredos antes do deploy:
 
-## Run Locally
+```bash
+npx wrangler secret put JWT_SECRET        # openssl rand -base64 48
+npx wrangler secret put INIT_DB_TOKEN     # openssl rand -hex 24
+npx wrangler secret put SMTP_ENC_KEY      # openssl rand -base64 32
+```
 
-**Prerequisites:**  Node.js
+Depois de cada deploy que mude o esquema, rode as migrações:
 
+```bash
+curl -X POST https://SEU-DOMINIO/api/init-db -H "x-init-token: $INIT_DB_TOKEN"
+```
 
-1. Install dependencies:
-   `npm install`
-2. Set the `GEMINI_API_KEY` in [.env.local](.env.local) to your Gemini API key
-3. Run the app:
-   `npm run dev`
+Veja `.env.example` para todas as variáveis.
+
+## Rodar localmente
+
+1. `npm install`
+2. Copie `.env.example` para `.env` e preencha `JWT_SECRET` e `INIT_DB_TOKEN`
+3. `npm run dev`

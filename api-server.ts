@@ -1,6 +1,7 @@
 import { serve } from '@hono/node-server';
 import { Hono } from 'hono';
 import Database from 'better-sqlite3';
+import 'dotenv/config';
 import app from './src/worker';
 
 const PORT = 3001;
@@ -40,7 +41,16 @@ const mainApp = new Hono();
 
 mainApp.use('*', async (c, next) => {
   // @ts-ignore
-  c.env = { ...(c.env || {}), DB: d1Mock };
+  c.env = {
+    ...((c.env as any) || {}),
+    DB: d1Mock,
+    JWT_SECRET: process.env.JWT_SECRET,
+    INIT_DB_TOKEN: process.env.INIT_DB_TOKEN,
+    SMTP_ENC_KEY: process.env.SMTP_ENC_KEY,
+    ALLOWED_ORIGINS: process.env.ALLOWED_ORIGINS,
+    ALLOW_RESET_DB: process.env.ALLOW_RESET_DB,
+    ADMIN_INITIAL_PASSWORD: process.env.ADMIN_INITIAL_PASSWORD,
+  };
   await next();
 });
 
@@ -51,7 +61,10 @@ const initDb = async () => {
   try {
     console.log('Initializing database...');
     // We call the init-db logic by simulating a request to the app
-    const res = await mainApp.request('/api/init-db', { method: 'POST' });
+    const res = await mainApp.request('/api/init-db', {
+      method: 'POST',
+      headers: { 'x-init-token': process.env.INIT_DB_TOKEN || '' },
+    });
     const data = await res.json();
     console.log('Database initialization result:', data);
   } catch (err) {
