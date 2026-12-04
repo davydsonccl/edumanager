@@ -20,6 +20,17 @@ curl -X POST https://SEU-DOMINIO/api/init-db -H "x-init-token: $INIT_DB_TOKEN"
 
 Veja `.env.example` para todas as variáveis.
 
+## Rede de ensino (modelo SisLAME)
+
+- **Rede**: cada escola pertence a uma rede (tabela `redes`). Na primeira migração todas as escolas existentes entram na "Rede principal". Transferências só acontecem entre escolas da mesma rede.
+- **Secretaria da rede**: perfil `secretaria`, criado pelo super admin em *Escolas > Redes de ensino*. Consulta todas as escolas da rede (painel *Rede de Ensino*, cadastro único, duplicados, registro de alterações) e não altera dados das escolas.
+- **Cadastro único do aluno**: CPF e código INEP não se repetem dentro da rede. Aluno que já existe em outra escola vem por transferência.
+- **Matrícula por escola e ano letivo**, com situação (cursando, aprovado, reprovado, transferido, abandono...). Cada aluno tem no máximo uma matrícula "cursando" por ano na rede.
+- **Educacenso**: campos de aluno, escola, turma e profissional; tela de pendências e planilhas CSV de conferência.
+- **Registro de alterações**: toda escrita feita por um usuário logado fica na tabela `auditoria` (quem, quando, escola, campos alterados), com senhas ocultas.
+
+Notas, frequência e matrículas não são apagadas ao excluir curso, turma ou disciplina: a exclusão é recusada se houver histórico.
+
 ## Rodar localmente
 
 1. `npm install`

@@ -1449,8 +1449,9 @@ app.post('/api/empresa', auth, perm('Configurações', 'editar'), async (c) => {
 
     app.get('/api/todas-empresas', auth, superOnly, async (c) => {
       const db = new DBWrapper(c.env.DB);
-      const rows = await db.prepare("SELECT id, nome FROM empresas").all();
-      return c.json(rows);
+      // Dados completos (menos a senha SMTP) para o formulário de edição não apagar campos
+      const rows = await db.prepare("SELECT e.*, r.nome AS rede_nome FROM empresas e LEFT JOIN redes r ON r.id = e.rede_id ORDER BY e.nome").all();
+      return c.json(rows.map(semSegredos));
     });
 
     app.post('/api/empresas', auth, superOnly, async (c) => {
