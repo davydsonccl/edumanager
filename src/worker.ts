@@ -20,7 +20,10 @@ const TOKEN_TTL = '12h';
 const MAX_TENTATIVAS = 5;
 const BLOQUEIO_MINUTOS = 15;
 const SENHA_MIN = 8;
+// Perfis que a escola cria. 'secretaria' (secretaria da rede) só é criado pelo super admin.
 const PERFIS_VALIDOS = ['admin', 'professor', 'funcionario', 'aluno'];
+const SITUACOES_MATRICULA = ['cursando', 'aprovado', 'reprovado', 'concluido', 'transferido', 'abandono', 'falecido', 'remanejado', 'cancelado'];
+const STATUS_FREQUENCIA = ['P', 'F', 'FJ'];
 
 class HttpError extends Error {
   constructor(public status: number, message: string) {
@@ -86,6 +89,128 @@ app.use('*', async (c, next) => {
   c.header('X-Content-Type-Options', 'nosniff');
   c.header('X-Frame-Options', 'DENY');
   c.header('Referrer-Policy', 'strict-origin-when-cross-origin');
+});
+
+// ---------- Registro de alterações (auditoria) ----------
+// Toda requisição que altera dados (POST/PUT/PATCH/DELETE) de um usuário logado é registrada:
+// quem, quando, em qual escola, o que (rota/entidade/id), resultado HTTP e os campos que mudaram.
+const CHAVES_SECRETAS = new Set(['senha', 'nova_senha', 'novaSenha', 'senhaAtual', 'admin_senha', 'smtp_pass', 'password', 'token', 'code', 'reset_token']);
+const CHAVES_IMAGEM = new Set(['foto', 'logo_url']);
+const ROTAS_SEM_AUDITORIA = ['/api/login', '/api/forgot-password', '/api/verify-reset-code', '/api/reset-password-with-code'];
+// Recurso da URL -> tabela, para guardar o "antes" de edições e exclusões
+const TABELA_DO_RECURSO: Record<string, string> = {
+  'alunos': 'alunos', 'funcionarios': 'funcionarios', 'cursos': 'cursos', 'disciplinas': 'disciplinas', 'turmas': 'turmas',
+  'financeiro': 'financeiro', 'comunicados': 'comunicados', 'usuarios': 'usuarios', 'matriculas': 'matriculas',
+  'professor-vinculos': 'professor_vinculos', 'solicitacoes-documentos': 'solicitacoes_documentos',
+  'solicitacoes-financeiras': 'solicitacoes_financeiras', 'empresas': 'empresas', 'transferencias': 'transferencias', 'redes': 'redes'
+};
+const MAX_AUDITORIA = 20000;
+
+const limparParaAuditoria = (v: any, depth = 0): any => {
+  if (v === null || v === undefined) return v;
+  if (Array.isArray(v)) return v.slice(0, 500).map(x => limparParaAuditoria(x, depth + 1));
+  if (typeof v === 'object') {
+    if (depth > 4) return '[...]';
+    const out: any = {};
+    for (const [k, val] of Object.entries(v)) {
+      if (CHAVES_SECRETAS.has(k) || k === 'senha_hash') out[k] = val ? '[oculto]' : val;
+      else if (CHAVES_IMAGEM.has(k)) out[k] = val ? '[imagem]' : val;
+      else out[k] = limparParaAuditoria(val, depth + 1);
+    }
+    return out;
+  }
+  if (typeof v === 'string' && v.length > 2000) return v.slice(0, 2000) + '…';
+  return v;
+};
+const jsonCurto = (v: any) => {
+  if (v === undefined || v === null) return null;
+  const s = JSON.stringify(v);
+  return s.length > MAX_AUDITORIA ? s.slice(0, MAX_AUDITORIA) + '…' : s;
+};
+const mesmoValor = (a: any, b: any) => {
+  if ((a === null || a === undefined || a === '') && (b === null || b === undefined || b === '')) return true;
+  if (typeof b === 'boolean') return (a ? 1 : 0) === (b ? 1 : 0);
+  if (typeof b === 'object') return JSON.stringify(b) === (typeof a === 'string' ? a : JSON.stringify(a));
+  return String(a) === String(b);
+};
+
+const registrarAuditoria = async (env: Env, reg: {
+  user: any; acao: string; metodo?: string; rota?: string; entidade?: string | null; entidade_id?: any;
+  status_http?: number; antes?: any; depois?: any; ip?: string | null; empresa_id?: any;
+}) => {
+  try {
+    const db = new DBWrapper(env.DB);
+    const u = reg.user || {};
+    await db.prepare(`INSERT INTO auditoria (empresa_id, rede_id, usuario_id, usuario_nome, perfil, acao, metodo, rota, entidade, entidade_id, status_http, antes, depois, ip, criado_em)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+      reg.empresa_id ?? u.empresa_id ?? null, u.rede_id ?? null, u.id ?? null, u.nome ?? null,
+      u.super_admin ? 'super_admin' : (u.perfil ?? null),
+      reg.acao, reg.metodo ?? null, reg.rota ?? null, reg.entidade ?? null, toInt(reg.entidade_id),
+      reg.status_http ?? null, jsonCurto(reg.antes), jsonCurto(reg.depois), reg.ip ?? null, new Date().toISOString()
+    );
+  } catch (e: any) {
+    // A auditoria nunca derruba a operação principal (ex.: tabela ainda não criada antes do init-db)
+    console.error('Falha ao registrar auditoria:', e?.message);
+  }
+};
+
+app.use('/api/*', async (c, next) => {
+  const metodo = c.req.method;
+  const rota = c.req.path;
+  if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(metodo) || ROTAS_SEM_AUDITORIA.includes(rota)) return next();
+
+  const partes = rota.split('/').filter(Boolean); // ['api', recurso, id?, sufixo?]
+  const recurso = partes[1] || '';
+  const idNaRota = partes[2] && /^\d+$/.test(partes[2]) ? toInt(partes[2]) : null;
+  const sufixo = idNaRota ? partes[3] : partes[2];
+  const tabela = TABELA_DO_RECURSO[recurso];
+
+  let corpo: any = null;
+  if (metodo !== 'DELETE') corpo = await c.req.json().catch(() => null); // o Hono guarda o corpo para o handler
+
+  let antes: any = null;
+  if (tabela && idNaRota) {
+    try {
+      antes = await new DBWrapper(c.env.DB).prepare(`SELECT * FROM ${tabela} WHERE id = ?`).get(idNaRota);
+    } catch { antes = null; }
+  }
+
+  await next();
+
+  const user = c.get('user');
+  if (!user && rota !== '/api/init-db') return;
+
+  // Só guarda o "antes" se o registro é da escola de quem alterou (ou se é super admin)
+  if (antes && 'empresa_id' in antes && !user?.super_admin && antes.empresa_id !== user?.empresa_id) antes = null;
+
+  let entidadeId: any = idNaRota;
+  if (!entidadeId && c.res.headers.get('content-type')?.includes('application/json')) {
+    const resp = await c.res.clone().json().catch(() => null);
+    entidadeId = resp?.id ?? null;
+  }
+
+  const acao = sufixo ? sufixo : metodo === 'DELETE' ? 'excluir' : idNaRota || metodo === 'PUT' ? 'editar' : 'criar';
+  let registroAntes: any = null;
+  let registroDepois: any = limparParaAuditoria(corpo);
+  if (antes && metodo === 'DELETE') {
+    registroAntes = limparParaAuditoria(antes);
+  } else if (antes && corpo && typeof corpo === 'object' && !Array.isArray(corpo)) {
+    // Edição: guarda só os campos que mudaram
+    registroAntes = {}; registroDepois = {};
+    for (const [k, v] of Object.entries(corpo)) {
+      if (!(k in antes) || mesmoValor(antes[k], v)) continue;
+      registroAntes[k] = antes[k];
+      registroDepois[k] = v;
+    }
+    registroAntes = limparParaAuditoria(registroAntes);
+    registroDepois = limparParaAuditoria(registroDepois);
+  }
+
+  await registrarAuditoria(c.env, {
+    user, acao, metodo, rota, entidade: recurso, entidade_id: entidadeId, status_http: c.res.status,
+    antes: registroAntes, depois: registroDepois, ip: c.req.header('cf-connecting-ip') || null,
+    empresa_id: antes?.empresa_id ?? user?.empresa_id ?? null
+  });
 });
 
 const toInt = (val: any) => {
@@ -195,19 +320,30 @@ const auth = async (c: any, next: any) => {
   // Sempre recarrega o usuário do banco: perfil, escola e status atuais valem mais que o token.
   const db = new DBWrapper(c.env.DB);
   const row = await db.prepare(
-    "SELECT id, empresa_id, aluno_id, professor_id, funcionario_id, nome, perfil, super_admin, status, token_version FROM usuarios WHERE id = ?"
+    "SELECT id, empresa_id, rede_id, aluno_id, professor_id, funcionario_id, nome, perfil, super_admin, status, token_version FROM usuarios WHERE id = ?"
   ).get(decoded.id);
   if (!row || (row.status && row.status !== 'ativo')) return c.json({ error: 'Token inválido' }, 401);
   if ((row.token_version || 0) !== (decoded.tv || 0)) return c.json({ error: 'Sessão expirada' }, 401);
 
   const user: any = { ...row, super_admin: row.super_admin === 1 };
 
-  // Super admin pode escolher a escola em foco
+  // Super admin escolhe qualquer escola em foco; a secretaria da rede, só escolas da própria rede.
   const requested = toInt(c.req.header('x-empresa-id'));
-  if (user.super_admin && requested) {
-    const existe = await db.prepare("SELECT id FROM empresas WHERE id = ?").get(requested);
-    if (!existe) return c.json({ error: 'Escola não encontrada' }, 404);
-    user.empresa_id = requested;
+  if (user.perfil === 'secretaria' && !user.super_admin) {
+    user.empresa_id = null;
+    if (requested) {
+      const escola = await db.prepare("SELECT id FROM empresas WHERE id = ? AND rede_id = ?").get(requested, user.rede_id);
+      if (!escola) return c.json({ error: 'Escola não encontrada nesta rede' }, 404);
+      user.empresa_id = requested;
+    }
+  } else {
+    if (user.super_admin && requested) {
+      const existe = await db.prepare("SELECT id FROM empresas WHERE id = ?").get(requested);
+      if (!existe) return c.json({ error: 'Escola não encontrada' }, 404);
+      user.empresa_id = requested;
+    }
+    const escola = user.empresa_id ? await db.prepare("SELECT rede_id FROM empresas WHERE id = ?").get(user.empresa_id) : null;
+    user.rede_id = escola?.rede_id ?? null;
   }
 
   c.set('user', user);
@@ -215,6 +351,7 @@ const auth = async (c: any, next: any) => {
 };
 
 const isAdminUser = (u: any) => !!u && (u.super_admin || u.perfil === 'admin');
+const isSecretariaRede = (u: any) => !!u && !u.super_admin && u.perfil === 'secretaria';
 
 const superOnly = async (c: any, next: any) => {
   if (!c.get('user')?.super_admin) return c.json({ error: 'Acesso negado' }, 403);
@@ -233,6 +370,11 @@ const COLUNA_ACAO: Record<Acao, string> = { acessar: 'pode_acessar', editar: 'po
 const temPermissao = async (db: DBWrapper, u: any, telas: string[], acao: Acao) => {
   if (isAdminUser(u)) return true;
   if (u.perfil === 'aluno') return false;
+  // Secretaria da rede consulta tudo da escola em foco; alterar exige permissão dada por aquela escola.
+  if (isSecretariaRede(u)) {
+    if (!u.empresa_id) return false;
+    if (acao === 'acessar') return true;
+  }
   const ph = telas.map(() => '?').join(',');
   const row = await db.prepare(
     `SELECT 1 AS ok FROM permissoes WHERE usuario_id = ? AND empresa_id = ? AND ${COLUNA_ACAO[acao]} = 1 AND tela IN (${ph}) LIMIT 1`
@@ -271,6 +413,19 @@ const alunoPermitido = async (c: any, db: DBWrapper, alunoIdRaw: any) => {
   }
   await exigirDaEscola(db, u.empresa_id, [['alunos', alunoId]]);
   return alunoId;
+};
+
+// Atualiza só as colunas enviadas no corpo (campos opcionais, como os do Educacenso)
+const CAMPOS_INEP_ESCOLA = ['codigo_inep', 'dependencia_administrativa', 'localizacao', 'municipio', 'uf', 'cep', 'codigo_municipio_ibge', 'situacao_funcionamento'];
+const CAMPOS_INEP_TURMA = ['codigo_inep', 'etapa_educacenso', 'tipo_atendimento', 'tipo_mediacao'];
+const CAMPOS_INEP_FUNCIONARIO = ['id_inep', 'data_nascimento', 'sexo', 'cor_raca', 'escolaridade', 'funcao_educacenso', 'tipo_vinculo'];
+const atualizarCamposPresentes = async (db: DBWrapper, tabela: 'empresas' | 'turmas' | 'funcionarios', id: any, empresaId: any, data: any, campos: string[]) => {
+  const presentes = campos.filter(k => data && k in data);
+  if (presentes.length === 0 || !id) return;
+  const valores = presentes.map(k => (data[k] === '' || data[k] === undefined ? null : String(data[k]).slice(0, 200)));
+  const filtroEscola = tabela === 'empresas' ? '' : ' AND empresa_id = ?';
+  await db.prepare(`UPDATE ${tabela} SET ${presentes.map(k => `${k} = ?`).join(', ')} WHERE id = ?${filtroEscola}`)
+    .run(...valores, toInt(id), ...(tabela === 'empresas' ? [] : [empresaId]));
 };
 
 const escapeHtml = (s: any) => String(s ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]!));
@@ -611,12 +766,76 @@ CREATE TABLE IF NOT EXISTS solicitacoes_financeiras (
       "CREATE UNIQUE INDEX IF NOT EXISTS uq_alunos_cpf ON alunos(empresa_id, cpf) WHERE cpf IS NOT NULL AND cpf <> ''",
       "CREATE UNIQUE INDEX IF NOT EXISTS uq_funcionarios_cpf ON funcionarios(empresa_id, cpf) WHERE cpf IS NOT NULL AND cpf <> ''",
       "CREATE UNIQUE INDEX IF NOT EXISTS uq_notas ON notas(empresa_id, aluno_id, disciplina_id, turma_id, bimestre)",
-      "CREATE UNIQUE INDEX IF NOT EXISTS uq_frequencias ON frequencias(empresa_id, aluno_id, disciplina_id, data)"
+      "CREATE UNIQUE INDEX IF NOT EXISTS uq_frequencias ON frequencias(empresa_id, aluno_id, disciplina_id, data)",
+
+      // ---- Etapa 1: integridade ----
+      // Célula de frequência "em branco" não é registro: só P, F e FJ contam
+      "DELETE FROM frequencias WHERE status IS NULL OR TRIM(status) = ''",
+      // Registros que apontam para alunos que não existem mais (exclusões antigas). O financeiro é mantido.
+      ...['notas', 'frequencias', 'matriculas', 'comunicados_lidos', 'solicitacoes_documentos', 'solicitacoes_financeiras', 'historico_remanejamentos', 'transferencias']
+        .map(t => `DELETE FROM ${t} WHERE aluno_id IS NOT NULL AND aluno_id NOT IN (SELECT id FROM alunos)`),
+      "UPDATE usuarios SET status = 'inativo' WHERE perfil = 'aluno' AND aluno_id IS NOT NULL AND aluno_id NOT IN (SELECT id FROM alunos)",
+      "DELETE FROM professor_vinculos WHERE funcionario_id NOT IN (SELECT id FROM funcionarios)",
+      "DELETE FROM professor_vinculos WHERE turma_id IS NOT NULL AND turma_id NOT IN (SELECT id FROM turmas)",
+      "DELETE FROM professor_vinculos WHERE disciplina_id IS NOT NULL AND disciplina_id NOT IN (SELECT id FROM disciplinas)",
+      "DELETE FROM permissoes WHERE usuario_id NOT IN (SELECT id FROM usuarios)",
+      "CREATE INDEX IF NOT EXISTS idx_matriculas_aluno ON matriculas(aluno_id)",
+      "CREATE INDEX IF NOT EXISTS idx_alunos_cpf ON alunos(cpf)",
+
+      // ---- Etapa 2: registro de alterações ----
+      `CREATE TABLE IF NOT EXISTS auditoria (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, empresa_id INTEGER, rede_id INTEGER, usuario_id INTEGER, usuario_nome TEXT, perfil TEXT,
+        acao TEXT, metodo TEXT, rota TEXT, entidade TEXT, entidade_id INTEGER, status_http INTEGER,
+        antes TEXT, depois TEXT, ip TEXT, criado_em TEXT)`,
+      "CREATE INDEX IF NOT EXISTS idx_auditoria_empresa ON auditoria(empresa_id, criado_em)",
+      "CREATE INDEX IF NOT EXISTS idx_auditoria_rede ON auditoria(rede_id, criado_em)",
+      "CREATE INDEX IF NOT EXISTS idx_auditoria_entidade ON auditoria(entidade, entidade_id)",
+
+      // ---- Etapa 3: rede, cadastro único e matrícula por escola e ano ----
+      "CREATE TABLE IF NOT EXISTS redes (id INTEGER PRIMARY KEY AUTOINCREMENT, nome TEXT NOT NULL, cnpj TEXT, uf TEXT, municipio TEXT, codigo_ibge TEXT, criado_em TEXT)",
+      "ALTER TABLE empresas ADD COLUMN rede_id INTEGER",
+      "ALTER TABLE usuarios ADD COLUMN rede_id INTEGER",
+      // Hoje todas as escolas já formam uma rede só (transferências entre todas): vira a "Rede principal"
+      "INSERT INTO redes (nome, criado_em) SELECT 'Rede principal', datetime('now') WHERE NOT EXISTS (SELECT 1 FROM redes)",
+      "UPDATE empresas SET rede_id = (SELECT MIN(id) FROM redes) WHERE rede_id IS NULL",
+      "CREATE INDEX IF NOT EXISTS idx_empresas_rede ON empresas(rede_id)",
+      "ALTER TABLE matriculas ADD COLUMN ano_letivo INTEGER",
+      "ALTER TABLE matriculas ADD COLUMN situacao TEXT DEFAULT 'cursando'",
+      "ALTER TABLE matriculas ADD COLUMN data_saida TEXT",
+      "ALTER TABLE matriculas ADD COLUMN tipo_ingresso TEXT",
+      "ALTER TABLE matriculas ADD COLUMN observacao TEXT",
+      "UPDATE matriculas SET situacao = 'cursando' WHERE situacao IS NULL AND (status IS NULL OR status = 'ativa')",
+      "UPDATE matriculas SET situacao = 'transferido', data_saida = COALESCE(data_saida, data_matricula) WHERE status = 'transferida' AND (situacao IS NULL OR situacao = 'cursando')",
+      "UPDATE matriculas SET ano_letivo = (SELECT t.ano_letivo FROM turmas t WHERE t.id = matriculas.turma_id) WHERE ano_letivo IS NULL",
+      "UPDATE matriculas SET ano_letivo = CAST(substr(data_matricula, 1, 4) AS INTEGER) WHERE ano_letivo IS NULL AND data_matricula GLOB '[0-9][0-9][0-9][0-9]*'",
+      // Aluno enturmado sem matrícula ativa ganha uma (origem: migração)
+      `INSERT INTO matriculas (empresa_id, aluno_id, turma_id, data_matricula, status, situacao, ano_letivo, tipo_ingresso)
+        SELECT a.empresa_id, a.id, a.turma_id, date('now'), 'ativa', 'cursando', t.ano_letivo, 'migracao'
+        FROM alunos a JOIN turmas t ON t.id = a.turma_id AND t.empresa_id = a.empresa_id
+        WHERE NOT EXISTS (SELECT 1 FROM matriculas m WHERE m.aluno_id = a.id AND m.situacao = 'cursando' AND COALESCE(m.ano_letivo, 0) = COALESCE(t.ano_letivo, 0))`,
+      // Uma matrícula "cursando" por aluno e ano em toda a rede: as mais antigas viram "remanejado"
+      `UPDATE matriculas SET situacao = 'remanejado', status = 'encerrada', data_saida = COALESCE(data_saida, date('now'))
+        WHERE situacao = 'cursando' AND id NOT IN (SELECT MAX(id) FROM matriculas WHERE situacao = 'cursando' GROUP BY aluno_id, COALESCE(ano_letivo, 0))`,
+      "CREATE UNIQUE INDEX IF NOT EXISTS uq_matricula_cursando ON matriculas(aluno_id, COALESCE(ano_letivo, 0)) WHERE situacao = 'cursando'",
+
+      // ---- Etapa 4: Educacenso ----
+      ...['id_inep', 'sexo', 'nome_social', 'uf_nascimento', 'transporte_poder_publico', 'transporte_veiculos', 'deficiencias', 'recursos_avaliacao']
+        .map(col => `ALTER TABLE alunos ADD COLUMN ${col} TEXT`),
+      "ALTER TABLE alunos ADD COLUMN transporte_escolar INTEGER DEFAULT 0",
+      "ALTER TABLE alunos ADD COLUMN certidao_nascimento TEXT",
+      "CREATE INDEX IF NOT EXISTS idx_alunos_inep ON alunos(id_inep)",
+      ...['codigo_inep', 'dependencia_administrativa', 'localizacao', 'municipio', 'uf', 'cep', 'codigo_municipio_ibge', 'situacao_funcionamento']
+        .map(col => `ALTER TABLE empresas ADD COLUMN ${col} TEXT`),
+      ...['codigo_inep', 'etapa_educacenso', 'tipo_atendimento', 'tipo_mediacao']
+        .map(col => `ALTER TABLE turmas ADD COLUMN ${col} TEXT`),
+      ...['id_inep', 'data_nascimento', 'sexo', 'cor_raca', 'escolaridade', 'funcao_educacenso', 'tipo_vinculo']
+        .map(col => `ALTER TABLE funcionarios ADD COLUMN ${col} TEXT`)
     ];
 
     for (const m of migrations) {
       try {
-        await db.exec(m);
+        // D1 exec trata quebras de linha como separador de comandos: envia cada migração em uma linha só
+        await db.exec(m.replace(/\s+/g, ' ').trim());
       } catch (e: any) {
         // Ignore errors like "duplicate column name"
         if (!e.message.includes("duplicate column name")) {
@@ -636,7 +855,7 @@ CREATE TABLE IF NOT EXISTS solicitacoes_financeiras (
     // Seed initial data (só em banco vazio)
     const empresaCount = await db.prepare("SELECT count(*) as count FROM empresas").get() as any;
     if (empresaCount.count === 0) {
-      const emp = await db.prepare("INSERT INTO empresas (nome, plano) VALUES (?, ?)").run("Escola EduManager", "Premium");
+      const emp = await db.prepare("INSERT INTO empresas (nome, plano, rede_id) VALUES (?, ?, (SELECT MIN(id) FROM redes))").run("Escola EduManager", "Premium");
       const senhaInicial = c.env.ADMIN_INITIAL_PASSWORD && c.env.ADMIN_INITIAL_PASSWORD.length >= SENHA_MIN
         ? c.env.ADMIN_INITIAL_PASSWORD
         : (senhaAdminGerada = randomPassword());
@@ -683,6 +902,12 @@ app.post('/api/login', async (c) => {
   }
   if (user.status && user.status !== 'ativo') return erroGenerico();
   await limparFalhas(db, chave);
+  const escolaLogin = user.empresa_id ? await db.prepare("SELECT rede_id FROM empresas WHERE id = ?").get(user.empresa_id) : null;
+  await registrarAuditoria(c.env, {
+    user: { ...user, rede_id: user.rede_id ?? escolaLogin?.rede_id ?? null, super_admin: user.super_admin === 1 },
+    acao: 'login', metodo: 'POST', rota: '/api/login', entidade: 'usuarios', entidade_id: user.id, status_http: 200,
+    ip: c.req.header('cf-connecting-ip') || null
+  });
 
   const token = assinarToken(c.env, user);
   return c.json({
@@ -697,6 +922,7 @@ app.post('/api/login', async (c) => {
       aluno_id: user.aluno_id,
       professor_id: user.professor_id,
       funcionario_id: user.funcionario_id,
+      rede_id: user.rede_id ?? escolaLogin?.rede_id ?? null,
       primeiro_acesso: user.primeiro_acesso === 1
     }
   });
@@ -998,6 +1224,7 @@ app.post('/api/empresa', auth, perm('Configurações', 'editar'), async (c) => {
     smtp_host, toInt(smtp_port), smtp_user, finalSmtpPass, smtp_from,
     currentUser.empresa_id
   );
+  await atualizarCamposPresentes(db, 'empresas', currentUser.empresa_id, null, data, CAMPOS_INEP_ESCOLA);
   return c.json({ success: true });
 });
 
@@ -1044,51 +1271,94 @@ app.post('/api/empresa', auth, perm('Configurações', 'editar'), async (c) => {
       return c.json(rows);
     });
 
-    app.post('/api/alunos', auth, perm('Alunos', 'editar'), async (c) => {
-  const db = new DBWrapper(c.env.DB);
+    // ---------- Cadastro do aluno ----------
+    // Campos gravados pelo formulário (inclui os do Educacenso). Listas são guardadas como JSON.
+    const CAMPOS_ALUNO = [
+      'nome', 'cpf', 'rg', 'data_nascimento', 'cidade_nascimento', 'cep', 'endereco', 'numero', 'bairro', 'cidade', 'estado',
+      'foto', 'nome_pai', 'nome_mae', 'responsavel_legal', 'telefone', 'email', 'problemas_saude', 'problemas_saude_outros',
+      'uso_medicamentos', 'medicamentos_quais', 'turma_id', 'posicao_sala', 'fileira', 'assento', 'whatsapp_responsavel', 'email_responsavel',
+      // Educacenso
+      'matricula', 'id_inep', 'nis', 'sexo', 'nome_social', 'cor_raca', 'nacionalidade', 'pais_origem', 'uf_nascimento', 'municipio_nascimento',
+      'certidao_nascimento', 'zona_residencial', 'localizacao_diferenciada', 'deficiencia', 'deficiencia_tipo', 'deficiencias',
+      'recursos_avaliacao', 'transporte_escolar', 'transporte_poder_publico', 'transporte_veiculos'
+    ];
+    const CAMPOS_ALUNO_INT = new Set(['turma_id', 'posicao_sala', 'fileira', 'assento']);
+    const CAMPOS_ALUNO_BOOL = new Set(['uso_medicamentos', 'deficiencia', 'transporte_escolar']);
+    const CAMPOS_ALUNO_LISTA = new Set(['problemas_saude', 'deficiencias', 'recursos_avaliacao', 'transporte_veiculos']);
 
-      const data = await c.req.json();
-      let { 
-        nome, cpf, rg = null, data_nascimento, cidade_nascimento = null, 
-        cep = null, endereco = null, numero = null, bairro = null, cidade = null, estado = null, 
-        foto = null, nome_pai = null, nome_mae = null, responsavel_legal = null, 
-        telefone = null, email = null, problemas_saude = [], problemas_saude_outros = null,
-        uso_medicamentos = 0, medicamentos_quais = null, whatsapp_responsavel = null, email_responsavel = null
-      } = data;
-      
-      // Clean CPF
-      cpf = cpf ? cpf.replace(/\D/g, '') : null;
-      if (cpf) {
-        const existing = await db.prepare("SELECT id FROM alunos WHERE cpf = ? AND empresa_id = ?").get(cpf, c.get('user').empresa_id);
-        if (existing) {
-          return c.json({ error: 'Já existe um aluno cadastrado com este CPF.' }, 400);
+    const valoresAluno = (data: any) => {
+      const v: Record<string, any> = {};
+      for (const k of CAMPOS_ALUNO) {
+        const raw = data[k];
+        if (CAMPOS_ALUNO_INT.has(k)) v[k] = toInt(raw);
+        else if (CAMPOS_ALUNO_BOOL.has(k)) v[k] = raw ? 1 : 0;
+        else if (CAMPOS_ALUNO_LISTA.has(k)) {
+          const lista = Array.isArray(raw) ? raw : (typeof raw === 'string' && raw.startsWith('[') ? JSON.parse(raw) : []);
+          v[k] = JSON.stringify(lista.filter((x: any) => typeof x === 'string').slice(0, 50));
+        }
+        else v[k] = raw === undefined || raw === '' ? null : raw;
+      }
+      v.cpf = v.cpf ? String(v.cpf).replace(/\D/g, '') || null : null;
+      v.id_inep = v.id_inep ? String(v.id_inep).replace(/\D/g, '') || null : null;
+      if (!v.deficiencia) { v.deficiencias = '[]'; v.deficiencia_tipo = null; }
+      if (!v.transporte_escolar) { v.transporte_poder_publico = null; v.transporte_veiculos = '[]'; }
+      return v;
+    };
+
+    // Cadastro único na rede: o mesmo CPF ou código INEP não pode existir em duas escolas da rede.
+    // Na edição, só confere o campo que mudou (duplicados antigos aparecem em /api/rede/duplicados e não travam o cadastro).
+    const conferirCadastroUnico = async (db: DBWrapper, user: any, v: any, alunoId: number | null, anterior: any = null) => {
+      if (!v.nome || !String(v.nome).trim()) throw new HttpError(400, 'Nome do aluno é obrigatório');
+      if (v.cpf && v.cpf.length !== 11) throw new HttpError(400, 'CPF deve ter 11 dígitos');
+      if (v.id_inep && v.id_inep.length !== 12) throw new HttpError(400, 'O código INEP do aluno deve ter 12 dígitos');
+      for (const [campo, rotulo] of [['cpf', 'CPF'], ['id_inep', 'código INEP']] as const) {
+        if (!v[campo] || (anterior && anterior[campo] === v[campo])) continue;
+        const outro = await db.prepare(`
+          SELECT a.id, a.empresa_id, e.nome AS escola FROM alunos a JOIN empresas e ON e.id = a.empresa_id
+          WHERE a.${campo} = ? AND a.id != ? AND (a.empresa_id = ? OR e.rede_id = ?) LIMIT 1
+        `).get(v[campo], alunoId || 0, user.empresa_id, user.rede_id ?? -1);
+        if (outro) {
+          if (outro.empresa_id === user.empresa_id) throw new HttpError(400, `Já existe outro aluno nesta escola com este ${rotulo}.`);
+          throw new HttpError(409, `Este aluno já tem cadastro na rede (${outro.escola}). Use a transferência para trazê-lo, em vez de criar um novo cadastro.`);
         }
       }
+    };
 
-      const turma_id = toInt(data.turma_id);
-      const posicao_sala = toInt(data.posicao_sala);
-      const fileira = toInt(data.fileira);
-      const assento = toInt(data.assento);
-      await exigirDaEscola(db, c.get('user').empresa_id, [['turmas', turma_id]]);
+    // Garante a matrícula "cursando" do aluno na turma (por escola e ano letivo da turma).
+    const garantirMatricula = async (db: DBWrapper, empresaId: any, alunoId: number, turmaId: number | null, tipoIngresso = 'matricula') => {
+      if (!turmaId) return null;
+      const turma = await db.prepare("SELECT id, ano_letivo FROM turmas WHERE id = ? AND empresa_id = ?").get(turmaId, empresaId);
+      if (!turma) throw new HttpError(404, 'Turma não encontrada nesta escola');
+      const ano = turma.ano_letivo ?? null;
+      const atual = await db.prepare("SELECT id, empresa_id, turma_id FROM matriculas WHERE aluno_id = ? AND situacao = 'cursando' AND COALESCE(ano_letivo, 0) = COALESCE(?, 0)").get(alunoId, ano);
+      if (atual) {
+        if (atual.empresa_id !== empresaId) throw new HttpError(409, 'O aluno já está matriculado em outra escola da rede neste ano. Use a transferência.');
+        if (atual.turma_id !== turmaId) await db.prepare("UPDATE matriculas SET turma_id = ? WHERE id = ?").run(turmaId, atual.id);
+        return atual.id;
+      }
+      // Novo ano letivo: matrículas "cursando" de anos anteriores nesta escola são concluídas
+      if (ano) {
+        await db.prepare("UPDATE matriculas SET situacao = 'concluido', status = 'encerrada', data_saida = COALESCE(data_saida, ?) WHERE aluno_id = ? AND empresa_id = ? AND situacao = 'cursando' AND ano_letivo IS NOT NULL AND ano_letivo < ?")
+          .run(new Date().toISOString().split('T')[0], alunoId, empresaId, ano);
+      }
+      const r = await db.prepare("INSERT INTO matriculas (empresa_id, aluno_id, turma_id, data_matricula, status, situacao, ano_letivo, tipo_ingresso) VALUES (?, ?, ?, ?, 'ativa', 'cursando', ?, ?)")
+        .run(empresaId, alunoId, turmaId, new Date().toISOString().split('T')[0], ano, tipoIngresso);
+      return r.lastInsertRowid;
+    };
 
-      const result = await db.prepare(`
-        INSERT INTO alunos (
-          nome, cpf, rg, data_nascimento, cidade_nascimento, 
-          cep, endereco, numero, bairro, cidade, estado, 
-          foto, nome_pai, nome_mae, responsavel_legal, 
-          telefone, email, problemas_saude, problemas_saude_outros,
-          uso_medicamentos, medicamentos_quais, turma_id, posicao_sala, 
-          fileira, assento, whatsapp_responsavel, email_responsavel, empresa_id
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        nome, cpf, rg, data_nascimento, cidade_nascimento, 
-        cep, endereco, numero, bairro, cidade, estado, 
-        foto, nome_pai, nome_mae, responsavel_legal, 
-        telefone, email, JSON.stringify(problemas_saude), problemas_saude_outros,
-        uso_medicamentos ? 1 : 0, medicamentos_quais, turma_id, posicao_sala,
-        fileira, assento, whatsapp_responsavel, email_responsavel, c.get('user').empresa_id
-      );
-      return c.json({ id: result.lastInsertRowid });
+    app.post('/api/alunos', auth, perm('Alunos', 'editar'), async (c) => {
+      const db = new DBWrapper(c.env.DB);
+      const user = c.get('user');
+      const v = valoresAluno(await c.req.json());
+      await exigirDaEscola(db, user.empresa_id, [['turmas', v.turma_id]]);
+      await conferirCadastroUnico(db, user, v, null);
+
+      const cols = [...CAMPOS_ALUNO, 'empresa_id'];
+      const result = await db.prepare(`INSERT INTO alunos (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`)
+        .run(...CAMPOS_ALUNO.map(k => v[k]), user.empresa_id);
+      const alunoId = Number(result.lastInsertRowid);
+      await garantirMatricula(db, user.empresa_id, alunoId, v.turma_id);
+      return c.json({ id: alunoId });
     });
 
     // Employee Endpoints
@@ -1130,6 +1400,7 @@ app.post('/api/empresa', auth, perm('Configurações', 'editar'), async (c) => {
         nome, cpf, rg, cep, endereco, numero, bairro, cidade, estado, 
         telefone, email, foto, cargo, data_admissao, disciplina_id, turma_id, c.get('user').empresa_id
       );
+      await atualizarCamposPresentes(db, 'funcionarios', result.lastInsertRowid, c.get('user').empresa_id, data, CAMPOS_INEP_FUNCIONARIO);
       return c.json({ id: result.lastInsertRowid });
     });
 
@@ -1163,6 +1434,7 @@ app.post('/api/empresa', auth, perm('Configurações', 'editar'), async (c) => {
         nome, cpf, rg, cep, endereco, numero, bairro, cidade, estado, 
         telefone, email, foto, cargo, data_admissao, disciplina_id, turma_id, c.req.param('id'), c.get('user').empresa_id
       );
+      await atualizarCamposPresentes(db, 'funcionarios', c.req.param('id'), c.get('user').empresa_id, data, CAMPOS_INEP_FUNCIONARIO);
       return c.json({ success: true });
     });
 
@@ -1170,7 +1442,8 @@ app.post('/api/empresa', auth, perm('Configurações', 'editar'), async (c) => {
     app.get('/api/empresas-rede', auth, perm('Transferências', 'acessar'), async (c) => {
       const db = new DBWrapper(c.env.DB);
       const empresa_id = c.get('user').empresa_id;
-      const rows = await db.prepare("SELECT id, nome FROM empresas WHERE id != ?").all(empresa_id || 0);
+      // Só escolas da mesma rede
+      const rows = await db.prepare("SELECT id, nome FROM empresas WHERE id != ? AND rede_id = ?").all(empresa_id || 0, c.get('user').rede_id ?? -1);
       return c.json(rows);
     });
 
@@ -1183,11 +1456,17 @@ app.post('/api/empresa', auth, perm('Configurações', 'editar'), async (c) => {
     app.post('/api/empresas', auth, superOnly, async (c) => {
       const db = new DBWrapper(c.env.DB);
       try {
-        const { nome, cnpj, endereco, telefone, email, admin_email, admin_senha } = await c.req.json();
+        const body = await c.req.json();
+        const { nome, cnpj, endereco, telefone, email, admin_email, admin_senha } = body;
         if (!nome) return c.json({ error: 'Nome da escola é obrigatório' }, 400);
+        const rede = toInt(body.rede_id)
+          ? await db.prepare("SELECT id FROM redes WHERE id = ?").get(toInt(body.rede_id))
+          : await db.prepare("SELECT MIN(id) AS id FROM redes").get();
+        if (!rede?.id) return c.json({ error: 'Rede não encontrada' }, 404);
         
-        const res = await db.prepare("INSERT INTO empresas (nome, cnpj, endereco, telefone, email) VALUES (?, ?, ?, ?, ?)").run(nome, cnpj, endereco, telefone, email);
+        const res = await db.prepare("INSERT INTO empresas (nome, cnpj, endereco, telefone, email, rede_id) VALUES (?, ?, ?, ?, ?, ?)").run(nome, cnpj, endereco, telefone, email, rede.id);
         const empresaId = res.lastInsertRowid;
+        await atualizarCamposPresentes(db, 'empresas', empresaId, null, body, CAMPOS_INEP_ESCOLA);
 
         // Ensure usuarios table has reset_token columns (in case init-db was run before they were added)
         try {
@@ -1237,6 +1516,12 @@ app.post('/api/empresa', auth, perm('Configurações', 'editar'), async (c) => {
         smtp_host, toInt(smtp_port), smtp_user, smtp_pass, smtp_from,
         c.req.param('id')
       );
+      await atualizarCamposPresentes(db, 'empresas', c.req.param('id'), null, body, CAMPOS_INEP_ESCOLA);
+      if ('rede_id' in body) {
+        const rede = await db.prepare("SELECT id FROM redes WHERE id = ?").get(toInt(body.rede_id));
+        if (!rede) return c.json({ error: 'Rede não encontrada' }, 404);
+        await db.prepare("UPDATE empresas SET rede_id = ? WHERE id = ?").run(rede.id, toInt(c.req.param('id')));
+      }
       return c.json({ success: true });
     });
 
@@ -1295,8 +1580,8 @@ app.post('/api/empresa', auth, perm('Configurações', 'editar'), async (c) => {
       if (tipo === 'interna') {
         escola_destino_id = toInt(data.escola_destino_id);
         if (!escola_destino_id || escola_destino_id === escola_origem_id) return c.json({ error: 'Escola de destino inválida' }, 400);
-        const destino = await db.prepare("SELECT id FROM empresas WHERE id = ?").get(escola_destino_id);
-        if (!destino) return c.json({ error: 'Escola de destino não encontrada' }, 404);
+        const destino = await db.prepare("SELECT id FROM empresas WHERE id = ? AND rede_id = ?").get(escola_destino_id, c.get('user').rede_id ?? -1);
+        if (!destino) return c.json({ error: 'Escola de destino não encontrada nesta rede' }, 404);
       }
 
       const pendente = await db.prepare("SELECT id FROM transferencias WHERE aluno_id = ? AND status = 'pendente'").get(aluno_id);
@@ -1329,6 +1614,8 @@ app.post('/api/empresa', auth, perm('Configurações', 'editar'), async (c) => {
         return c.json({ error: `Muitas buscas sem resultado. Tente novamente em ${BLOQUEIO_MINUTOS} minutos.` }, 429);
       }
 
+      const mesmaRede = await db.prepare("SELECT id FROM empresas WHERE id = ? AND rede_id = ?").get(escola_origem_id, c.get('user').rede_id ?? -1);
+      if (!mesmaRede) return c.json({ error: 'Escola de origem não encontrada nesta rede' }, 404);
       const aluno = await db.prepare("SELECT id FROM alunos WHERE cpf = ? AND empresa_id = ?").get(cpf, escola_origem_id);
       if (!aluno) {
         await registrarFalha(db, chave);
@@ -1379,9 +1666,12 @@ app.post('/api/empresa', auth, perm('Configurações', 'editar'), async (c) => {
           // O histórico acadêmico acompanha o aluno; o financeiro fica com a escola de origem
           await db.prepare("UPDATE frequencias SET empresa_id = ? WHERE aluno_id = ? AND empresa_id = ?").run(destino, transfer.aluno_id, origem);
           await db.prepare("UPDATE notas SET empresa_id = ? WHERE aluno_id = ? AND empresa_id = ?").run(destino, transfer.aluno_id, origem);
-          await db.prepare("UPDATE matriculas SET status = 'transferida' WHERE aluno_id = ? AND empresa_id = ?").run(transfer.aluno_id, origem);
+          await db.prepare("UPDATE matriculas SET status = 'transferida', situacao = 'transferido', data_saida = ? WHERE aluno_id = ? AND empresa_id = ? AND situacao = 'cursando'")
+            .run(data_aprovacao.split('T')[0], transfer.aluno_id, origem);
         } else if (transfer.tipo === 'externa') {
-          await db.prepare("UPDATE alunos SET status = 'transferido' WHERE id = ? AND empresa_id = ?").run(transfer.aluno_id, empresa_id);
+          await db.prepare("UPDATE alunos SET status = 'transferido', turma_id = NULL WHERE id = ? AND empresa_id = ?").run(transfer.aluno_id, empresa_id);
+          await db.prepare("UPDATE matriculas SET status = 'transferida', situacao = 'transferido', data_saida = ? WHERE aluno_id = ? AND empresa_id = ? AND situacao = 'cursando'")
+            .run(data_aprovacao.split('T')[0], transfer.aluno_id, empresa_id);
         }
       }
 
@@ -1522,89 +1812,49 @@ app.post('/api/empresa', auth, perm('Configurações', 'editar'), async (c) => {
     });
 
     app.post('/api/alunos/:id', auth, perm('Alunos', 'editar'), async (c) => {
-  const db = new DBWrapper(c.env.DB);
-
-      const data = await c.req.json();
-      let { 
-        nome, cpf, rg = null, data_nascimento, cidade_nascimento = null, 
-        cep = null, endereco = null, numero = null, bairro = null, cidade = null, estado = null, 
-        foto = null, nome_pai = null, nome_mae = null, responsavel_legal = null, 
-        telefone = null, email = null, problemas_saude = [], problemas_saude_outros = null,
-        uso_medicamentos = 0, medicamentos_quais = null, whatsapp_responsavel = null, email_responsavel = null, motivo_remanejamento = null 
-      } = data;
-      
-      // Clean CPF
-      cpf = cpf ? cpf.replace(/\D/g, '') : null;
-      if (cpf) {
-        const existing = await db.prepare("SELECT id FROM alunos WHERE cpf = ? AND empresa_id = ? AND id != ?").get(cpf, c.get('user').empresa_id, c.req.param('id'));
-        if (existing) {
-          return c.json({ error: 'Já existe outro aluno cadastrado com este CPF.' }, 400);
-        }
-      }
-
-      const turma_id = toInt(data.turma_id);
-      const posicao_sala = toInt(data.posicao_sala);
-      const fileira = toInt(data.fileira);
-      const assento = toInt(data.assento);
-      
-      const empresaId = c.get('user').empresa_id;
+      const db = new DBWrapper(c.env.DB);
+      const user = c.get('user');
+      const empresaId = user.empresa_id;
       const alunoId = toInt(c.req.param('id'));
-      await exigirDaEscola(db, empresaId, [['alunos', alunoId], ['turmas', turma_id]]);
-
-      // Check if turma changed to record history
-      const currentAluno = await db.prepare("SELECT turma_id FROM alunos WHERE id = ? AND empresa_id = ?").get(alunoId, empresaId) as any;
-      if (currentAluno && currentAluno.turma_id !== turma_id) {
+      const data = await c.req.json();
+      const v = valoresAluno(data);
+      await exigirDaEscola(db, empresaId, [['alunos', alunoId], ['turmas', v.turma_id]]);
+      const currentAluno = await db.prepare("SELECT turma_id, cpf, id_inep FROM alunos WHERE id = ? AND empresa_id = ?").get(alunoId, empresaId) as any;
+      await conferirCadastroUnico(db, user, v, alunoId, currentAluno);
+      if (currentAluno && currentAluno.turma_id !== v.turma_id) {
         await db.prepare("INSERT INTO historico_remanejamentos (empresa_id, aluno_id, turma_anterior_id, turma_nova_id, data_remanejamento, motivo) VALUES (?, ?, ?, ?, ?, ?)")
-          .run(empresaId, alunoId, currentAluno.turma_id, turma_id, new Date().toISOString(), motivo_remanejamento || 'Remanejamento de turma');
-        
-        if (turma_id) {
-          // Carry over academic data (grades and attendance) matching by discipline name
-          const newTurma = await db.prepare("SELECT curso_id FROM turmas WHERE id = ? AND empresa_id = ?").get(turma_id, empresaId) as any;
-          if (newTurma) {
-            const newDisciplinas = await db.prepare("SELECT id, nome FROM disciplinas WHERE curso_id = ? AND empresa_id = ?").all(newTurma.curso_id, empresaId) as any[];
-            for (const d of newDisciplinas) {
-              // Update grades
-              await db.prepare(`
-                UPDATE notas 
-                SET turma_id = ?, disciplina_id = ? 
-                WHERE aluno_id = ? AND empresa_id = ? AND disciplina_id IN (
-                  SELECT id FROM disciplinas WHERE empresa_id = ? AND UPPER(TRIM(nome)) = UPPER(TRIM(?))
-                )
-              `).run(turma_id, d.id, alunoId, empresaId, empresaId, d.nome);
+          .run(empresaId, alunoId, currentAluno.turma_id, v.turma_id, new Date().toISOString(), data.motivo_remanejamento || 'Remanejamento de turma');
 
-              // Update attendance
-              await db.prepare(`
-                UPDATE frequencias 
-                SET turma_id = ?, disciplina_id = ? 
-                WHERE aluno_id = ? AND empresa_id = ? AND disciplina_id IN (
-                  SELECT id FROM disciplinas WHERE empresa_id = ? AND UPPER(TRIM(nome)) = UPPER(TRIM(?))
-                )
-              `).run(turma_id, d.id, alunoId, empresaId, empresaId, d.nome);
+        if (v.turma_id) {
+          const antiga = currentAluno.turma_id ? await db.prepare("SELECT ano_letivo FROM turmas WHERE id = ? AND empresa_id = ?").get(currentAluno.turma_id, empresaId) : null;
+          const nova = await db.prepare("SELECT curso_id, ano_letivo FROM turmas WHERE id = ? AND empresa_id = ?").get(v.turma_id, empresaId) as any;
+          const mesmoAno = !antiga || (antiga.ano_letivo ?? null) === (nova?.ano_letivo ?? null);
+          // Remanejamento dentro do mesmo ano leva notas e frequência do ano (casando disciplinas pelo nome)
+          if (nova && mesmoAno && currentAluno.turma_id) {
+            const newDisciplinas = await db.prepare("SELECT id, nome FROM disciplinas WHERE curso_id = ? AND empresa_id = ?").all(nova.curso_id, empresaId) as any[];
+            for (const d of newDisciplinas) {
+              for (const t of ['notas', 'frequencias']) {
+                await db.prepare(`
+                  UPDATE ${t} SET turma_id = ?, disciplina_id = ?
+                  WHERE aluno_id = ? AND empresa_id = ? AND turma_id = ? AND disciplina_id IN (
+                    SELECT id FROM disciplinas WHERE empresa_id = ? AND UPPER(TRIM(nome)) = UPPER(TRIM(?))
+                  )
+                `).run(v.turma_id, d.id, alunoId, empresaId, currentAluno.turma_id, empresaId, d.nome);
+              }
             }
           }
-          
-          // Also update the current matricula to the new turma
-          await db.prepare("UPDATE matriculas SET turma_id = ? WHERE aluno_id = ? AND empresa_id = ?").run(turma_id, c.req.param('id'), c.get('user').empresa_id);
+          let tipo = 'rematricula';
+          if (currentAluno.turma_id && mesmoAno) tipo = 'remanejamento';
+          else if (!currentAluno.turma_id) {
+            const ultima = await db.prepare("SELECT situacao FROM matriculas WHERE aluno_id = ? ORDER BY id DESC LIMIT 1").get(alunoId);
+            tipo = ultima?.situacao === 'transferido' ? 'transferencia' : ultima ? 'rematricula' : 'matricula';
+          }
+          await garantirMatricula(db, empresaId, alunoId!, v.turma_id, tipo);
         }
       }
 
-      await db.prepare(`
-        UPDATE alunos SET 
-          nome = ?, cpf = ?, rg = ?, data_nascimento = ?, cidade_nascimento = ?, 
-          cep = ?, endereco = ?, numero = ?, bairro = ?, cidade = ?, estado = ?, 
-          foto = ?, nome_pai = ?, nome_mae = ?, responsavel_legal = ?, 
-          telefone = ?, email = ?, problemas_saude = ?, problemas_saude_outros = ?,
-          uso_medicamentos = ?, medicamentos_quais = ?, turma_id = ?, posicao_sala = ?,
-          fileira = ?, assento = ?, whatsapp_responsavel = ?, email_responsavel = ?
-        WHERE id = ? AND empresa_id = ?
-      `).run(
-        nome, cpf, rg, data_nascimento, cidade_nascimento, 
-        cep, endereco, numero, bairro, cidade, estado, 
-        foto, nome_pai, nome_mae, responsavel_legal, 
-        telefone, email, JSON.stringify(problemas_saude), problemas_saude_outros,
-        uso_medicamentos ? 1 : 0, medicamentos_quais, turma_id, posicao_sala,
-        fileira, assento, whatsapp_responsavel, email_responsavel, c.req.param('id'), c.get('user').empresa_id
-      );
+      await db.prepare(`UPDATE alunos SET ${CAMPOS_ALUNO.map(k => `${k} = ?`).join(', ')} WHERE id = ? AND empresa_id = ?`)
+        .run(...CAMPOS_ALUNO.map(k => v[k]), alunoId, empresaId);
       return c.json({ success: true });
     });
 
@@ -1615,6 +1865,16 @@ app.post('/api/empresa', auth, perm('Configurações', 'editar'), async (c) => {
 
       const existe = await db.prepare("SELECT id FROM alunos WHERE id = ? AND empresa_id = ?").get(id, empresa_id);
       if (!existe) return c.json({ error: 'Aluno não encontrado' }, 404);
+
+      // Cadastro único: se o aluno tem vida escolar em outra escola (matrícula, notas, transferência), não se apaga.
+      const historicoFora = await db.prepare(`
+        SELECT (SELECT COUNT(*) FROM matriculas WHERE aluno_id = ? AND empresa_id != ?)
+             + (SELECT COUNT(*) FROM notas WHERE aluno_id = ? AND empresa_id != ?)
+             + (SELECT COUNT(*) FROM transferencias WHERE aluno_id = ? AND status = 'aprovada') AS n
+      `).get(id, empresa_id, id, empresa_id, id);
+      if (Number(historicoFora?.n) > 0) {
+        return c.json({ error: 'Este aluno tem histórico em outra escola da rede e não pode ser excluído. Altere a situação dele para inativo.' }, 409);
+      }
 
       // 1. Delete linked user and their permissions
       const linkedUser = await db.prepare("SELECT id FROM usuarios WHERE aluno_id = ? AND empresa_id = ?").get(id, empresa_id) as any;
@@ -1640,29 +1900,42 @@ app.post('/api/empresa', auth, perm('Configurações', 'editar'), async (c) => {
       return c.json({ success: true });
     });
 
+    // Exclusões acadêmicas não apagam histórico: se já houver notas, frequência ou matrículas, a exclusão é recusada.
+    const contarHistorico = async (db: DBWrapper, empresaId: any, coluna: 'turma_id' | 'disciplina_id', ids: any[]) => {
+      if (ids.length === 0) return 0;
+      const ph = ids.map(() => '?').join(',');
+      const tabelas = coluna === 'turma_id' ? ['notas', 'frequencias', 'matriculas'] : ['notas', 'frequencias'];
+      let total = 0;
+      for (const t of tabelas) {
+        const r = await db.prepare(`SELECT COUNT(*) AS n FROM ${t} WHERE empresa_id = ? AND ${coluna} IN (${ph})`).get(empresaId, ...ids);
+        total += Number(r?.n) || 0;
+      }
+      return total;
+    };
+    const MSG_HISTORICO = 'Existem notas, frequências ou matrículas ligadas a este registro. Para preservar o histórico escolar, ele não pode ser excluído.';
+
     app.delete('/api/cursos/:id', auth, perm('Acadêmico', 'excluir'), async (c) => {
       const db = new DBWrapper(c.env.DB);
       const id = toInt(c.req.param('id'));
       const empresa_id = c.get('user').empresa_id;
+      await exigirDaEscola(db, empresa_id, [['cursos', id]]);
 
-      // 1. Get all turmas for this curso
-      const turmas = await db.prepare("SELECT id FROM turmas WHERE curso_id = ? AND empresa_id = ?").all(id, empresa_id);
-      const turmaIds = turmas.map((t: any) => t.id);
-
-      if (turmaIds.length > 0) {
-        const placeholders = turmaIds.map(() => '?').join(',');
-        // Unlink students from these turmas
-        await db.prepare(`UPDATE alunos SET turma_id = NULL WHERE turma_id IN (${placeholders}) AND empresa_id = ?`).run(...turmaIds, empresa_id);
-        // Delete turmas
-        await db.prepare(`DELETE FROM turmas WHERE id IN (${placeholders}) AND empresa_id = ?`).run(...turmaIds, empresa_id);
+      const turmaIds = (await db.prepare("SELECT id FROM turmas WHERE curso_id = ? AND empresa_id = ?").all(id, empresa_id)).map((t: any) => t.id);
+      const discIds = (await db.prepare("SELECT id FROM disciplinas WHERE curso_id = ? AND empresa_id = ?").all(id, empresa_id)).map((d: any) => d.id);
+      if ((await contarHistorico(db, empresa_id, 'turma_id', turmaIds)) + (await contarHistorico(db, empresa_id, 'disciplina_id', discIds)) > 0) {
+        return c.json({ error: MSG_HISTORICO }, 409);
       }
 
-      // 2. Delete disciplines
-      await db.prepare("DELETE FROM disciplinas WHERE curso_id = ? AND empresa_id = ?").run(id, empresa_id);
-
-      // 3. Delete the curso
+      for (const tid of turmaIds) {
+        await db.prepare("UPDATE alunos SET turma_id = NULL WHERE turma_id = ? AND empresa_id = ?").run(tid, empresa_id);
+        await db.prepare("DELETE FROM professor_vinculos WHERE turma_id = ? AND empresa_id = ?").run(tid, empresa_id);
+        await db.prepare("DELETE FROM turmas WHERE id = ? AND empresa_id = ?").run(tid, empresa_id);
+      }
+      for (const did of discIds) {
+        await db.prepare("DELETE FROM professor_vinculos WHERE disciplina_id = ? AND empresa_id = ?").run(did, empresa_id);
+        await db.prepare("DELETE FROM disciplinas WHERE id = ? AND empresa_id = ?").run(did, empresa_id);
+      }
       await db.prepare("DELETE FROM cursos WHERE id = ? AND empresa_id = ?").run(id, empresa_id);
-      
       return c.json({ success: true });
     });
 
@@ -1670,17 +1943,11 @@ app.post('/api/empresa', auth, perm('Configurações', 'editar'), async (c) => {
       const db = new DBWrapper(c.env.DB);
       const id = toInt(c.req.param('id'));
       const empresa_id = c.get('user').empresa_id;
+      await exigirDaEscola(db, empresa_id, [['disciplinas', id]]);
+      if (await contarHistorico(db, empresa_id, 'disciplina_id', [id])) return c.json({ error: MSG_HISTORICO }, 409);
 
-      // 1. Delete professor vinculos
       await db.prepare("DELETE FROM professor_vinculos WHERE disciplina_id = ? AND empresa_id = ?").run(id, empresa_id);
-      
-      // 2. Delete related notes and frequencies
-      await db.prepare("DELETE FROM notas WHERE disciplina_id = ? AND empresa_id = ?").run(id, empresa_id);
-      await db.prepare("DELETE FROM frequencias WHERE disciplina_id = ? AND empresa_id = ?").run(id, empresa_id);
-
-      // 3. Delete the disciplina
       await db.prepare("DELETE FROM disciplinas WHERE id = ? AND empresa_id = ?").run(id, empresa_id);
-      
       return c.json({ success: true });
     });
 
@@ -1688,20 +1955,12 @@ app.post('/api/empresa', auth, perm('Configurações', 'editar'), async (c) => {
       const db = new DBWrapper(c.env.DB);
       const id = toInt(c.req.param('id'));
       const empresa_id = c.get('user').empresa_id;
+      await exigirDaEscola(db, empresa_id, [['turmas', id]]);
+      if (await contarHistorico(db, empresa_id, 'turma_id', [id])) return c.json({ error: MSG_HISTORICO }, 409);
 
-      // 1. Unlink students
       await db.prepare("UPDATE alunos SET turma_id = NULL WHERE turma_id = ? AND empresa_id = ?").run(id, empresa_id);
-      
-      // 2. Delete professor vinculos
       await db.prepare("DELETE FROM professor_vinculos WHERE turma_id = ? AND empresa_id = ?").run(id, empresa_id);
-
-      // 3. Delete related notes and frequencies
-      await db.prepare("DELETE FROM notas WHERE turma_id = ? AND empresa_id = ?").run(id, empresa_id);
-      await db.prepare("DELETE FROM frequencias WHERE turma_id = ? AND empresa_id = ?").run(id, empresa_id);
-
-      // 4. Delete the turma
       await db.prepare("DELETE FROM turmas WHERE id = ? AND empresa_id = ?").run(id, empresa_id);
-      
       return c.json({ success: true });
     });
 
@@ -1795,6 +2054,7 @@ app.post('/api/empresa', auth, perm('Configurações', 'editar'), async (c) => {
       await exigirDaEscola(db, c.get('user').empresa_id, [['cursos', curso_id]]);
 
       const result = await db.prepare("INSERT INTO turmas (nome, turno, capacidade, ano_letivo, curso_id, empresa_id) VALUES (?, ?, ?, ?, ?, ?)").run(nome, turno, capacidade, ano_letivo, curso_id, c.get('user').empresa_id);
+      await atualizarCamposPresentes(db, 'turmas', result.lastInsertRowid, c.get('user').empresa_id, data, CAMPOS_INEP_TURMA);
       return c.json({ id: result.lastInsertRowid });
     });
 
@@ -1809,25 +2069,63 @@ app.post('/api/empresa', auth, perm('Configurações', 'editar'), async (c) => {
       await exigirDaEscola(db, c.get('user').empresa_id, [['cursos', curso_id]]);
 
       await db.prepare("UPDATE turmas SET nome = ?, turno = ?, capacidade = ?, ano_letivo = ?, curso_id = ? WHERE id = ? AND empresa_id = ?").run(nome, turno, capacidade, ano_letivo, curso_id, c.req.param('id'), c.get('user').empresa_id);
+      await atualizarCamposPresentes(db, 'turmas', c.req.param('id'), c.get('user').empresa_id, data, CAMPOS_INEP_TURMA);
       return c.json({ success: true });
     });
 
     app.post('/api/matriculas', auth, perm('Alunos', 'editar'), async (c) => {
-  const db = new DBWrapper(c.env.DB);
-
+      const db = new DBWrapper(c.env.DB);
       const data = await c.req.json();
+      const empresaId = c.get('user').empresa_id;
       const aluno_id = toInt(data.aluno_id);
       const turma_id = toInt(data.turma_id);
       if (!aluno_id || !turma_id) return c.json({ error: 'Aluno e turma são obrigatórios' }, 400);
-      await exigirDaEscola(db, c.get('user').empresa_id, [['alunos', aluno_id], ['turmas', turma_id]]);
+      await exigirDaEscola(db, empresaId, [['alunos', aluno_id], ['turmas', turma_id]]);
+      const tipo = ['matricula', 'rematricula', 'transferencia', 'remanejamento'].includes(data.tipo_ingresso) ? data.tipo_ingresso : 'matricula';
+      const id = await garantirMatricula(db, empresaId, aluno_id, turma_id, tipo);
+      await db.prepare("UPDATE alunos SET turma_id = ? WHERE id = ? AND empresa_id = ?").run(turma_id, aluno_id, empresaId);
+      return c.json({ id });
+    });
 
-      const data_matricula = new Date().toISOString().split('T')[0];
-      const result = await db.prepare("INSERT INTO matriculas (aluno_id, turma_id, data_matricula, empresa_id) VALUES (?, ?, ?, ?)").run(aluno_id, turma_id, data_matricula, c.get('user').empresa_id);
-      
-      // Update student's turma_id as well
-      await db.prepare("UPDATE alunos SET turma_id = ? WHERE id = ? AND empresa_id = ?").run(turma_id, aluno_id, c.get('user').empresa_id);
-      
-      return c.json({ id: result.lastInsertRowid });
+    // Encerra a matrícula do ano com a situação final (aprovado, reprovado, abandono...)
+    app.post('/api/matriculas/:id/situacao', auth, perm('Alunos', 'editar'), async (c) => {
+      const db = new DBWrapper(c.env.DB);
+      const empresaId = c.get('user').empresa_id;
+      const id = toInt(c.req.param('id'));
+      const { situacao, observacao, data_saida } = await c.req.json();
+      if (!SITUACOES_MATRICULA.includes(situacao)) return c.json({ error: 'Situação inválida' }, 400);
+      const m = await db.prepare("SELECT * FROM matriculas WHERE id = ? AND empresa_id = ?").get(id, empresaId);
+      if (!m) return c.json({ error: 'Matrícula não encontrada' }, 404);
+      if (situacao === 'cursando') {
+        const outra = await db.prepare("SELECT id FROM matriculas WHERE aluno_id = ? AND situacao = 'cursando' AND COALESCE(ano_letivo, 0) = COALESCE(?, 0) AND id != ?").get(m.aluno_id, m.ano_letivo, id);
+        if (outra) return c.json({ error: 'O aluno já tem matrícula ativa neste ano' }, 409);
+      }
+      const hoje = new Date().toISOString().split('T')[0];
+      await db.prepare("UPDATE matriculas SET situacao = ?, status = ?, data_saida = ?, observacao = COALESCE(?, observacao) WHERE id = ? AND empresa_id = ?")
+        .run(situacao, situacao === 'cursando' ? 'ativa' : 'encerrada', situacao === 'cursando' ? null : (data_saida || hoje), observacao ?? null, id, empresaId);
+      // Saiu da escola: tira da turma e marca o cadastro
+      if (['transferido', 'abandono', 'falecido', 'cancelado'].includes(situacao)) {
+        await db.prepare("UPDATE alunos SET turma_id = NULL, status = ? WHERE id = ? AND empresa_id = ? AND turma_id IS ?")
+          .run(situacao === 'transferido' ? 'transferido' : 'inativo', m.aluno_id, empresaId, m.turma_id);
+      }
+      return c.json({ success: true });
+    });
+
+    // Histórico de matrículas do aluno em toda a rede (vida escolar)
+    app.get('/api/alunos/:id/matriculas', auth, staff, async (c) => {
+      const db = new DBWrapper(c.env.DB);
+      const alunoId = await alunoPermitido(c, db, c.req.param('id'));
+      const user = c.get('user');
+      const rows = await db.prepare(`
+        SELECT m.id, m.empresa_id, m.ano_letivo, m.situacao, m.tipo_ingresso, m.data_matricula, m.data_saida, m.observacao,
+               e.nome AS escola_nome, t.nome AS turma_nome
+        FROM matriculas m
+        JOIN empresas e ON e.id = m.empresa_id
+        LEFT JOIN turmas t ON t.id = m.turma_id AND t.empresa_id = m.empresa_id
+        WHERE m.aluno_id = ? AND (m.empresa_id = ? OR e.rede_id = ?)
+        ORDER BY COALESCE(m.ano_letivo, 0) DESC, m.id DESC
+      `).all(alunoId, user.empresa_id, user.rede_id ?? -1);
+      return c.json(rows);
     });
 
     app.get('/api/configuracoes', auth, perm('Configurações', 'acessar'), async (c) => {
@@ -1838,7 +2136,9 @@ app.post('/api/empresa', auth, perm('Configurações', 'editar'), async (c) => {
 
     app.post('/api/configuracoes', auth, perm('Configurações', 'editar'), async (c) => {
       const db = new DBWrapper(c.env.DB);
-      const { nome, cnpj, endereco, telefone, email, diretor, secretario, msg_cobranca_whatsapp, msg_cobranca_email } = await c.req.json();
+      const body = await c.req.json();
+      const { nome, cnpj, endereco, telefone, email, diretor, secretario, msg_cobranca_whatsapp, msg_cobranca_email } = body;
+      await atualizarCamposPresentes(db, 'empresas', c.get('user').empresa_id, null, body, CAMPOS_INEP_ESCOLA);
       await db.prepare(`
         UPDATE empresas SET 
           nome = ?, cnpj = ?, endereco = ?, telefone = ?, email = ?, 
@@ -1927,6 +2227,12 @@ app.post('/api/empresa', auth, perm('Configurações', 'editar'), async (c) => {
       const { aluno_id, disciplina_id, turma_id, data, status, justificativa } = await c.req.json();
       const empresaId = c.get('user').empresa_id;
       await exigirDaEscola(db, empresaId, [['alunos', aluno_id], ['disciplinas', disciplina_id], ['turmas', turma_id]]);
+      if (!status) {
+        // Desmarcar = apagar o registro do dia
+        await db.prepare("DELETE FROM frequencias WHERE aluno_id = ? AND disciplina_id = ? AND data = ? AND empresa_id = ?").run(toInt(aluno_id), toInt(disciplina_id), data, empresaId);
+        return c.json({ success: true });
+      }
+      if (!STATUS_FREQUENCIA.includes(status)) return c.json({ error: 'Status de frequência inválido (use P, F ou FJ)' }, 400);
       const existing = await db.prepare("SELECT id FROM frequencias WHERE aluno_id = ? AND disciplina_id = ? AND data = ? AND empresa_id = ?")
         .get(toInt(aluno_id), toInt(disciplina_id), data, empresaId);
       if (existing) {
@@ -1951,7 +2257,7 @@ app.post('/api/empresa', auth, perm('Configurações', 'editar'), async (c) => {
           COUNT(CASE WHEN status = 'F' THEN 1 END) as ausencias,
           COUNT(*) as total
         FROM frequencias
-        WHERE turma_id = ? AND disciplina_id = ? AND empresa_id = ?
+        WHERE turma_id = ? AND disciplina_id = ? AND empresa_id = ? AND status IN ('P', 'F', 'FJ')
         GROUP BY aluno_id
       `).all(toInt(turmaId), toInt(disciplinaId), empresa_id);
       
@@ -1979,12 +2285,18 @@ app.post('/api/empresa', auth, perm('Configurações', 'editar'), async (c) => {
       await exigirDaEscola(db, empresa_id, [['disciplinas', disciplina_id], ['turmas', turma_id]]);
       for (const freq of frequencias) {
         await exigirDaEscola(db, empresa_id, [['alunos', freq.aluno_id]]);
+        if (freq.status && !STATUS_FREQUENCIA.includes(freq.status)) return c.json({ error: 'Status de frequência inválido (use P, F ou FJ)' }, 400);
       }
       
       for (const freq of frequencias) {
         const aluno_id = toInt(freq.aluno_id);
         const disc_id = toInt(disciplina_id);
         const t_id = toInt(turma_id);
+
+        if (!freq.status) {
+          await db.prepare("DELETE FROM frequencias WHERE aluno_id = ? AND disciplina_id = ? AND data = ? AND empresa_id = ?").run(aluno_id, disc_id, data, empresa_id);
+          continue;
+        }
 
         const existing = await db.prepare(`
           SELECT id FROM frequencias 
@@ -2010,7 +2322,7 @@ app.post('/api/empresa', auth, perm('Configurações', 'editar'), async (c) => {
   const db = new DBWrapper(c.env.DB);
 
       const alunoId = await alunoPermitido(c, db, c.req.param('alunoId'));
-      const rows = await db.prepare("SELECT * FROM frequencias WHERE aluno_id = ? AND empresa_id = ? ORDER BY data DESC").all(alunoId, c.get('user').empresa_id);
+      const rows = await db.prepare("SELECT * FROM frequencias WHERE aluno_id = ? AND empresa_id = ? AND status IN ('P', 'F', 'FJ') ORDER BY data DESC").all(alunoId, c.get('user').empresa_id);
       const total = rows.length;
       const presentes = rows.filter((r: any) => r.status === 'P').length;
       const justificadas = rows.filter((r: any) => r.status === 'FJ').length;
@@ -2164,9 +2476,9 @@ app.post('/api/empresa', auth, perm('Configurações', 'editar'), async (c) => {
         db.prepare(`
           SELECT 
             COUNT(*) as total,
-            SUM(CASE WHEN status IN ('P', 'FJ', 'presente') THEN 1 ELSE 0 END) as presencas
+            SUM(CASE WHEN status IN ('P', 'FJ') THEN 1 ELSE 0 END) as presencas
           FROM frequencias
-          WHERE aluno_id = ? AND empresa_id = ?
+          WHERE aluno_id = ? AND empresa_id = ? AND status IN ('P', 'F', 'FJ')
         `).get(alunoId, empresaId),
         db.prepare(`
           SELECT id, descricao, valor, status, vencimento
@@ -2176,7 +2488,8 @@ app.post('/api/empresa', auth, perm('Configurações', 'editar'), async (c) => {
         `).all(alunoId, empresaId)
       ]);
 
-      const percentualFrequencia = frequencia.total > 0 ? (frequencia.presencas / frequencia.total) * 100 : 100;
+      const totalFreq = Number(frequencia?.total) || 0;
+      const percentualFrequencia = totalFreq > 0 ? (Number(frequencia.presencas) || 0) / totalFreq * 100 : 100;
 
       return c.json({
         notas,
@@ -2286,6 +2599,357 @@ app.post('/api/empresa', auth, perm('Configurações', 'editar'), async (c) => {
       const db = new DBWrapper(c.env.DB);
       const { status } = await c.req.json();
       await db.prepare("UPDATE solicitacoes_financeiras SET status = ? WHERE id = ? AND empresa_id = ?").run(status, toInt(c.req.param('id')), c.get('user').empresa_id);
+      return c.json({ success: true });
+    });
+
+    // =====================================================================
+    // Educacenso: pendências de preenchimento e planilha de conferência
+    // =====================================================================
+    const vazio = (v: any) => v === null || v === undefined || String(v).trim() === '';
+    const listaJson = (v: any): string[] => { try { const x = JSON.parse(v || '[]'); return Array.isArray(x) ? x : []; } catch { return []; } };
+
+    const pendenciasEscola = async (db: DBWrapper, empresaId: any) => {
+      const escola = await db.prepare("SELECT * FROM empresas WHERE id = ?").get(empresaId);
+      const alunos = await db.prepare(`
+        SELECT a.*, (SELECT COUNT(*) FROM matriculas m WHERE m.aluno_id = a.id AND m.empresa_id = a.empresa_id AND m.situacao = 'cursando') AS matriculas_ativas
+        FROM alunos a WHERE a.empresa_id = ? AND (a.status IS NULL OR a.status = 'ativo') ORDER BY a.nome`).all(empresaId);
+      const turmas = await db.prepare("SELECT * FROM turmas WHERE empresa_id = ? ORDER BY ano_letivo DESC, nome").all(empresaId);
+      const funcionarios = await db.prepare("SELECT * FROM funcionarios WHERE empresa_id = ? AND (status IS NULL OR status = 'ativo') ORDER BY nome").all(empresaId);
+      const hoje = new Date().toISOString().split('T')[0];
+
+      const pEscola: string[] = [];
+      if (!/^\d{8}$/.test(escola?.codigo_inep || '')) pEscola.push('Código INEP da escola (8 dígitos)');
+      for (const [k, r] of [['dependencia_administrativa', 'Dependência administrativa'], ['localizacao', 'Localização (urbana/rural)'], ['municipio', 'Município'], ['uf', 'UF']]) {
+        if (vazio(escola?.[k])) pEscola.push(r);
+      }
+
+      const pAlunos = alunos.map((a: any) => {
+        const f: string[] = [];
+        if (vazio(a.data_nascimento)) f.push('Data de nascimento');
+        else if (a.data_nascimento > hoje) f.push('Data de nascimento no futuro');
+        if (vazio(a.sexo)) f.push('Sexo');
+        if (vazio(a.cor_raca)) f.push('Cor/raça');
+        if (vazio(a.nacionalidade)) f.push('Nacionalidade');
+        if ((a.nacionalidade || 'Brasileira') === 'Brasileira' && (vazio(a.uf_nascimento) || vazio(a.municipio_nascimento))) f.push('UF e município de nascimento');
+        if (a.nacionalidade === 'Estrangeira' && vazio(a.pais_origem)) f.push('País de nacionalidade');
+        if (vazio(a.nome_mae) && vazio(a.nome_pai)) f.push('Filiação (mãe ou pai)');
+        if (vazio(a.zona_residencial)) f.push('Zona de residência');
+        if (a.id_inep && !/^\d{12}$/.test(a.id_inep)) f.push('Código INEP do aluno inválido');
+        if (a.cpf && !/^\d{11}$/.test(a.cpf)) f.push('CPF inválido');
+        if (a.deficiencia && listaJson(a.deficiencias).length === 0 && vazio(a.deficiencia_tipo)) f.push('Tipo de deficiência/TEA/altas habilidades');
+        if (a.transporte_escolar && vazio(a.transporte_poder_publico)) f.push('Poder público responsável pelo transporte');
+        if (!a.matriculas_ativas) f.push('Sem matrícula ativa (enturmação)');
+        return { id: a.id, nome: a.nome, faltando: f };
+      }).filter((x: any) => x.faltando.length);
+
+      const pTurmas = turmas.map((t: any) => {
+        const f: string[] = [];
+        if (vazio(t.etapa_educacenso)) f.push('Etapa de ensino');
+        if (vazio(t.turno)) f.push('Turno');
+        if (vazio(t.ano_letivo)) f.push('Ano letivo');
+        if (vazio(t.tipo_mediacao)) f.push('Mediação didático-pedagógica');
+        return { id: t.id, nome: t.nome, faltando: f };
+      }).filter((x: any) => x.faltando.length);
+
+      const pFunc = funcionarios.map((p: any) => {
+        const f: string[] = [];
+        if (vazio(p.cpf)) f.push('CPF');
+        if (vazio(p.data_nascimento)) f.push('Data de nascimento');
+        if (vazio(p.sexo)) f.push('Sexo');
+        if (vazio(p.cor_raca)) f.push('Cor/raça');
+        if (vazio(p.escolaridade)) f.push('Escolaridade');
+        if (vazio(p.funcao_educacenso)) f.push('Função exercida na escola');
+        return { id: p.id, nome: p.nome, faltando: f };
+      }).filter((x: any) => x.faltando.length);
+
+      return {
+        escola: pEscola,
+        alunos: pAlunos,
+        turmas: pTurmas,
+        funcionarios: pFunc,
+        totais: { alunos: alunos.length, alunos_pendentes: pAlunos.length, turmas: turmas.length, turmas_pendentes: pTurmas.length, funcionarios: funcionarios.length, funcionarios_pendentes: pFunc.length }
+      };
+    };
+
+    app.get('/api/educacenso/pendencias', auth, perm(['Educacenso', 'Alunos'], 'acessar'), async (c) => {
+      const db = new DBWrapper(c.env.DB);
+      const empresaId = c.get('user').empresa_id;
+      if (!empresaId) return c.json({ error: 'Selecione uma escola' }, 400);
+      return c.json(await pendenciasEscola(db, empresaId));
+    });
+
+    const csvCelula = (v: any) => {
+      let s = v === null || v === undefined ? '' : String(v);
+      if (/^[=+\-@]/.test(s)) s = "'" + s; // evita fórmulas ao abrir no Excel
+      return /[;"\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    };
+    const gerarCsv = (colunas: [string, string][], linhas: any[]) =>
+      '﻿' + [colunas.map(([, r]) => csvCelula(r)).join(';'), ...linhas.map(l => colunas.map(([k]) => csvCelula(l[k])).join(';'))].join('\r\n');
+
+    app.get('/api/educacenso/exportar/:tipo', auth, perm(['Educacenso', 'Alunos'], 'acessar'), async (c) => {
+      const db = new DBWrapper(c.env.DB);
+      const empresaId = c.get('user').empresa_id;
+      if (!empresaId) return c.json({ error: 'Selecione uma escola' }, 400);
+      const tipo = c.req.param('tipo');
+      let colunas: [string, string][] = [];
+      let linhas: any[] = [];
+      if (tipo === 'alunos') {
+        colunas = [['id_inep', 'Código INEP'], ['nome', 'Nome'], ['nome_social', 'Nome social'], ['cpf', 'CPF'], ['data_nascimento', 'Nascimento'],
+          ['sexo', 'Sexo'], ['cor_raca', 'Cor/raça'], ['nome_mae', 'Mãe'], ['nome_pai', 'Pai'], ['nacionalidade', 'Nacionalidade'], ['pais_origem', 'País'],
+          ['uf_nascimento', 'UF nasc.'], ['municipio_nascimento', 'Município nasc.'], ['nis', 'NIS'], ['certidao_nascimento', 'Certidão'],
+          ['zona_residencial', 'Zona'], ['localizacao_diferenciada', 'Localização diferenciada'], ['cep', 'CEP'], ['cidade', 'Município residência'], ['estado', 'UF residência'],
+          ['deficiencias_txt', 'Deficiência/TEA/AH'], ['recursos_txt', 'Recursos para avaliações INEP'], ['transporte_txt', 'Transporte escolar'], ['transporte_poder_publico', 'Poder público transp.'], ['veiculos_txt', 'Veículos'],
+          ['turma_nome', 'Turma'], ['etapa_educacenso', 'Etapa'], ['ano_letivo', 'Ano'], ['situacao', 'Situação']];
+        linhas = (await db.prepare(`
+          SELECT a.*, t.nome AS turma_nome, t.etapa_educacenso, m.ano_letivo, m.situacao
+          FROM alunos a
+          LEFT JOIN matriculas m ON m.aluno_id = a.id AND m.empresa_id = a.empresa_id AND m.situacao = 'cursando'
+          LEFT JOIN turmas t ON t.id = m.turma_id AND t.empresa_id = a.empresa_id
+          WHERE a.empresa_id = ? ORDER BY a.nome`).all(empresaId)).map((a: any) => ({
+            ...a,
+            deficiencias_txt: a.deficiencia ? (listaJson(a.deficiencias).join(', ') || a.deficiencia_tipo || 'Sim') : 'Não',
+            recursos_txt: listaJson(a.recursos_avaliacao).join(', '),
+            transporte_txt: a.transporte_escolar ? 'Sim' : 'Não',
+            veiculos_txt: listaJson(a.transporte_veiculos).join(', ')
+          }));
+      } else if (tipo === 'turmas') {
+        colunas = [['codigo_inep', 'Código INEP'], ['nome', 'Turma'], ['ano_letivo', 'Ano'], ['turno', 'Turno'], ['etapa_educacenso', 'Etapa'], ['tipo_mediacao', 'Mediação'], ['tipo_atendimento', 'Tipo de atendimento'], ['curso_nome', 'Curso'], ['alunos', 'Matrículas ativas']];
+        linhas = await db.prepare(`
+          SELECT t.*, c.nome AS curso_nome, (SELECT COUNT(*) FROM matriculas m WHERE m.turma_id = t.id AND m.empresa_id = t.empresa_id AND m.situacao = 'cursando') AS alunos
+          FROM turmas t LEFT JOIN cursos c ON c.id = t.curso_id AND c.empresa_id = t.empresa_id WHERE t.empresa_id = ? ORDER BY t.ano_letivo DESC, t.nome`).all(empresaId);
+      } else if (tipo === 'funcionarios') {
+        colunas = [['id_inep', 'Código INEP'], ['nome', 'Nome'], ['cpf', 'CPF'], ['data_nascimento', 'Nascimento'], ['sexo', 'Sexo'], ['cor_raca', 'Cor/raça'], ['escolaridade', 'Escolaridade'], ['funcao_educacenso', 'Função'], ['tipo_vinculo', 'Vínculo'], ['cargo', 'Cargo']];
+        linhas = await db.prepare("SELECT * FROM funcionarios WHERE empresa_id = ? AND (status IS NULL OR status = 'ativo') ORDER BY nome").all(empresaId);
+      } else {
+        return c.json({ error: 'Tipo inválido' }, 400);
+      }
+      return new Response(gerarCsv(colunas, linhas), {
+        headers: { 'content-type': 'text/csv; charset=utf-8', 'content-disposition': `attachment; filename="educacenso-${tipo}.csv"` }
+      });
+    });
+
+    // =====================================================================
+    // Secretaria da rede: visão consolidada de todas as escolas da rede
+    // =====================================================================
+    const redeAuth = async (c: any, next: any) => {
+      const u = c.get('user');
+      if (!u?.super_admin && u?.perfil !== 'secretaria') return c.json({ error: 'Acesso negado' }, 403);
+      await next();
+    };
+    // Secretaria: sempre a própria rede. Super admin: ?rede_id= ou a rede da escola em foco.
+    const redeAlvo = async (c: any, db: DBWrapper) => {
+      const u = c.get('user');
+      if (!u.super_admin) {
+        if (!u.rede_id) throw new HttpError(403, 'Usuário sem rede');
+        return u.rede_id;
+      }
+      const pedida = toInt(c.req.query('rede_id'));
+      if (pedida) {
+        const r = await db.prepare("SELECT id FROM redes WHERE id = ?").get(pedida);
+        if (!r) throw new HttpError(404, 'Rede não encontrada');
+        return pedida;
+      }
+      return u.rede_id ?? (await db.prepare("SELECT MIN(id) AS id FROM redes").get())?.id;
+    };
+
+    app.get('/api/rede', auth, redeAuth, async (c) => {
+      const db = new DBWrapper(c.env.DB);
+      const redeId = await redeAlvo(c, db);
+      return c.json(await db.prepare("SELECT * FROM redes WHERE id = ?").get(redeId));
+    });
+
+    app.get('/api/rede/escolas', auth, redeAuth, async (c) => {
+      const db = new DBWrapper(c.env.DB);
+      const redeId = await redeAlvo(c, db);
+      return c.json(await db.prepare("SELECT id, nome, codigo_inep, municipio, uf, localizacao, dependencia_administrativa FROM empresas WHERE rede_id = ? ORDER BY nome").all(redeId));
+    });
+
+    app.get('/api/rede/resumo', auth, redeAuth, async (c) => {
+      const db = new DBWrapper(c.env.DB);
+      const redeId = await redeAlvo(c, db);
+      const ano = toInt(c.req.query('ano')) || new Date().getFullYear();
+      const escolas = await db.prepare(`
+        SELECT e.id, e.nome, e.codigo_inep, e.municipio, e.localizacao,
+          (SELECT COUNT(*) FROM alunos a WHERE a.empresa_id = e.id AND (a.status IS NULL OR a.status = 'ativo')) AS alunos_ativos,
+          (SELECT COUNT(*) FROM matriculas m WHERE m.empresa_id = e.id AND m.situacao = 'cursando' AND m.ano_letivo = ?) AS matriculas_ano,
+          (SELECT COUNT(*) FROM matriculas m WHERE m.empresa_id = e.id AND m.ano_letivo = ? AND m.situacao = 'transferido') AS transferidos_ano,
+          (SELECT COUNT(*) FROM matriculas m WHERE m.empresa_id = e.id AND m.ano_letivo = ? AND m.situacao = 'abandono') AS abandonos_ano,
+          (SELECT COUNT(*) FROM matriculas m WHERE m.empresa_id = e.id AND m.ano_letivo = ? AND m.situacao = 'aprovado') AS aprovados_ano,
+          (SELECT COUNT(*) FROM matriculas m WHERE m.empresa_id = e.id AND m.ano_letivo = ? AND m.situacao = 'reprovado') AS reprovados_ano,
+          (SELECT COUNT(*) FROM turmas t WHERE t.empresa_id = e.id AND t.ano_letivo = ?) AS turmas_ano,
+          (SELECT COUNT(*) FROM funcionarios f WHERE f.empresa_id = e.id AND (f.status IS NULL OR f.status = 'ativo')) AS funcionarios,
+          (SELECT ROUND(100.0 * SUM(CASE WHEN fr.status IN ('P', 'FJ') THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 1)
+             FROM frequencias fr WHERE fr.empresa_id = e.id AND fr.status IN ('P', 'F', 'FJ') AND substr(fr.data, 1, 4) = ?) AS frequencia_media,
+          (SELECT ROUND(AVG(n.valor), 2) FROM notas n JOIN turmas t2 ON t2.id = n.turma_id AND t2.empresa_id = n.empresa_id
+             WHERE n.empresa_id = e.id AND n.valor IS NOT NULL AND t2.ano_letivo = ?) AS media_notas,
+          (SELECT COUNT(*) FROM transferencias tr WHERE tr.status = 'pendente' AND (tr.escola_origem_id = e.id OR tr.escola_destino_id = e.id)) AS transferencias_pendentes,
+          (SELECT COUNT(*) FROM alunos a WHERE a.empresa_id = e.id AND (a.status IS NULL OR a.status = 'ativo')
+             AND (a.sexo IS NULL OR a.sexo = '' OR a.cor_raca IS NULL OR a.cor_raca = '' OR a.data_nascimento IS NULL OR a.data_nascimento = '')) AS alunos_sem_dados_censo
+        FROM empresas e WHERE e.rede_id = ? ORDER BY e.nome
+      `).all(ano, ano, ano, ano, ano, ano, String(ano), ano, redeId);
+      const soma = (k: string) => escolas.reduce((acc: number, e: any) => acc + (Number(e[k]) || 0), 0);
+      return c.json({
+        ano,
+        totais: {
+          escolas: escolas.length,
+          alunos_ativos: soma('alunos_ativos'), matriculas_ano: soma('matriculas_ano'), turmas_ano: soma('turmas_ano'),
+          funcionarios: soma('funcionarios'), transferidos_ano: soma('transferidos_ano'), abandonos_ano: soma('abandonos_ano'),
+          aprovados_ano: soma('aprovados_ano'), reprovados_ano: soma('reprovados_ano'),
+          transferencias_pendentes: soma('transferencias_pendentes'), alunos_sem_dados_censo: soma('alunos_sem_dados_censo')
+        },
+        escolas
+      });
+    });
+
+    // Busca no cadastro único: nome, CPF ou código INEP em todas as escolas da rede
+    app.get('/api/rede/alunos', auth, redeAuth, async (c) => {
+      const db = new DBWrapper(c.env.DB);
+      const redeId = await redeAlvo(c, db);
+      const busca = String(c.req.query('busca') || '').trim();
+      if (busca.length < 3) return c.json([]);
+      const digitos = busca.replace(/\D/g, '');
+      const rows = await db.prepare(`
+        SELECT a.id, a.nome, a.cpf, a.id_inep, a.data_nascimento, a.nome_mae, a.status, a.empresa_id, e.nome AS escola_nome, t.nome AS turma_nome
+        FROM alunos a JOIN empresas e ON e.id = a.empresa_id
+        LEFT JOIN turmas t ON t.id = a.turma_id AND t.empresa_id = a.empresa_id
+        WHERE e.rede_id = ? AND (a.nome LIKE ? OR (? != '' AND (a.cpf = ? OR a.id_inep = ?)))
+        ORDER BY a.nome LIMIT 50
+      `).all(redeId, `%${busca}%`, digitos, digitos, digitos);
+      return c.json(rows);
+    });
+
+    app.get('/api/rede/alunos/:id', auth, redeAuth, async (c) => {
+      const db = new DBWrapper(c.env.DB);
+      const redeId = await redeAlvo(c, db);
+      const id = toInt(c.req.param('id'));
+      const aluno = await db.prepare(`
+        SELECT a.*, e.nome AS escola_nome FROM alunos a JOIN empresas e ON e.id = a.empresa_id WHERE a.id = ? AND e.rede_id = ?`).get(id, redeId);
+      if (!aluno) return c.json({ error: 'Aluno não encontrado na rede' }, 404);
+      delete aluno.foto;
+      const matriculas = await db.prepare(`
+        SELECT m.id, m.ano_letivo, m.situacao, m.tipo_ingresso, m.data_matricula, m.data_saida, e.nome AS escola_nome, t.nome AS turma_nome
+        FROM matriculas m JOIN empresas e ON e.id = m.empresa_id LEFT JOIN turmas t ON t.id = m.turma_id AND t.empresa_id = m.empresa_id
+        WHERE m.aluno_id = ? AND e.rede_id = ? ORDER BY COALESCE(m.ano_letivo, 0) DESC, m.id DESC`).all(id, redeId);
+      const transferencias = await db.prepare(`
+        SELECT tr.id, tr.tipo, tr.status, tr.data_solicitacao, tr.data_aprovacao, tr.escola_externa_nome, eo.nome AS origem, ed.nome AS destino
+        FROM transferencias tr LEFT JOIN empresas eo ON eo.id = tr.escola_origem_id LEFT JOIN empresas ed ON ed.id = tr.escola_destino_id
+        WHERE tr.aluno_id = ? AND (eo.rede_id = ? OR ed.rede_id = ?) ORDER BY tr.id DESC`).all(id, redeId, redeId);
+      return c.json({ aluno, matriculas, transferencias });
+    });
+
+    // Possíveis cadastros duplicados na rede (mesmo CPF, ou mesmo nome + nascimento + mãe)
+    app.get('/api/rede/duplicados', auth, redeAuth, async (c) => {
+      const db = new DBWrapper(c.env.DB);
+      const redeId = await redeAlvo(c, db);
+      const porCpf = await db.prepare(`
+        SELECT a.cpf AS chave, 'CPF' AS criterio, GROUP_CONCAT(a.id || ':' || a.nome || ' (' || e.nome || ')', ' | ') AS alunos, COUNT(*) AS qtd
+        FROM alunos a JOIN empresas e ON e.id = a.empresa_id
+        WHERE e.rede_id = ? AND a.cpf IS NOT NULL AND a.cpf != '' GROUP BY a.cpf HAVING COUNT(*) > 1`).all(redeId);
+      const porNome = await db.prepare(`
+        SELECT UPPER(TRIM(a.nome)) || ' / ' || a.data_nascimento AS chave, 'Nome + nascimento + mãe' AS criterio,
+               GROUP_CONCAT(a.id || ':' || a.nome || ' (' || e.nome || ')', ' | ') AS alunos, COUNT(*) AS qtd
+        FROM alunos a JOIN empresas e ON e.id = a.empresa_id
+        WHERE e.rede_id = ? AND a.data_nascimento IS NOT NULL AND a.data_nascimento != ''
+        GROUP BY UPPER(TRIM(a.nome)), a.data_nascimento, UPPER(TRIM(COALESCE(a.nome_mae, ''))) HAVING COUNT(*) > 1`).all(redeId);
+      return c.json([...porCpf, ...porNome]);
+    });
+
+    // =====================================================================
+    // Registro de alterações (consulta)
+    // =====================================================================
+    app.get('/api/auditoria', auth, async (c) => {
+      const db = new DBWrapper(c.env.DB);
+      const u = c.get('user');
+      const where: string[] = [];
+      const params: any[] = [];
+      if (u.super_admin || u.perfil === 'secretaria') {
+        // Visão da rede; ?empresa_id= filtra uma escola da rede
+        const redeId = await redeAlvo(c, db);
+        where.push('(a.rede_id = ? OR a.empresa_id IN (SELECT id FROM empresas WHERE rede_id = ?))');
+        params.push(redeId, redeId);
+        const escola = toInt(c.req.query('empresa_id'));
+        if (escola) { where.push('a.empresa_id = ?'); params.push(escola); }
+      } else {
+        if (!(await temPermissao(db, u, ['Auditoria'], 'acessar'))) return c.json({ error: 'Acesso negado' }, 403);
+        where.push('a.empresa_id = ?');
+        params.push(u.empresa_id);
+      }
+      const filtros: [string, string][] = [['entidade', 'a.entidade = ?'], ['acao', 'a.acao = ?']];
+      for (const [q, sql] of filtros) {
+        const v = c.req.query(q);
+        if (v) { where.push(sql); params.push(v); }
+      }
+      for (const [q, sql] of [['entidade_id', 'a.entidade_id = ?'], ['usuario_id', 'a.usuario_id = ?']] as const) {
+        const v = toInt(c.req.query(q));
+        if (v) { where.push(sql); params.push(v); }
+      }
+      const de = c.req.query('de'); const ate = c.req.query('ate');
+      if (de) { where.push('a.criado_em >= ?'); params.push(de); }
+      if (ate) { where.push('a.criado_em <= ?'); params.push(`${ate}T23:59:59.999Z`); }
+      const busca = c.req.query('busca');
+      if (busca) { where.push('(a.usuario_nome LIKE ? OR a.rota LIKE ?)'); params.push(`%${busca}%`, `%${busca}%`); }
+      const limite = Math.min(toInt(c.req.query('limite')) || 100, 500);
+      const pagina = Math.max(toInt(c.req.query('pagina')) || 1, 1);
+      const rows = await db.prepare(`
+        SELECT a.*, e.nome AS escola_nome FROM auditoria a LEFT JOIN empresas e ON e.id = a.empresa_id
+        WHERE ${where.join(' AND ')} ORDER BY a.id DESC LIMIT ? OFFSET ?`).all(...params, limite, (pagina - 1) * limite);
+      return c.json(rows);
+    });
+
+    // =====================================================================
+    // Redes e usuários da secretaria (só super admin)
+    // =====================================================================
+    app.get('/api/redes', auth, superOnly, async (c) => {
+      const db = new DBWrapper(c.env.DB);
+      return c.json(await db.prepare("SELECT r.*, (SELECT COUNT(*) FROM empresas e WHERE e.rede_id = r.id) AS escolas FROM redes r ORDER BY r.nome").all());
+    });
+
+    app.post('/api/redes', auth, superOnly, async (c) => {
+      const db = new DBWrapper(c.env.DB);
+      const { nome, cnpj, uf, municipio, codigo_ibge } = await c.req.json();
+      if (!nome || !String(nome).trim()) return c.json({ error: 'Nome da rede é obrigatório' }, 400);
+      const r = await db.prepare("INSERT INTO redes (nome, cnpj, uf, municipio, codigo_ibge, criado_em) VALUES (?, ?, ?, ?, ?, ?)")
+        .run(String(nome).trim(), cnpj || null, uf || null, municipio || null, codigo_ibge || null, new Date().toISOString());
+      return c.json({ id: r.lastInsertRowid });
+    });
+
+    app.put('/api/redes/:id', auth, superOnly, async (c) => {
+      const db = new DBWrapper(c.env.DB);
+      const { nome, cnpj, uf, municipio, codigo_ibge } = await c.req.json();
+      if (!nome || !String(nome).trim()) return c.json({ error: 'Nome da rede é obrigatório' }, 400);
+      await db.prepare("UPDATE redes SET nome = ?, cnpj = ?, uf = ?, municipio = ?, codigo_ibge = ? WHERE id = ?")
+        .run(String(nome).trim(), cnpj || null, uf || null, municipio || null, codigo_ibge || null, toInt(c.req.param('id')));
+      return c.json({ success: true });
+    });
+
+    app.get('/api/redes/:id/usuarios', auth, superOnly, async (c) => {
+      const db = new DBWrapper(c.env.DB);
+      return c.json(await db.prepare("SELECT id, nome, email, status FROM usuarios WHERE perfil = 'secretaria' AND rede_id = ? ORDER BY nome").all(toInt(c.req.param('id'))));
+    });
+
+    app.post('/api/redes/:id/usuarios', auth, superOnly, async (c) => {
+      const db = new DBWrapper(c.env.DB);
+      const redeId = toInt(c.req.param('id'));
+      const rede = await db.prepare("SELECT id FROM redes WHERE id = ?").get(redeId);
+      if (!rede) return c.json({ error: 'Rede não encontrada' }, 404);
+      const body = await c.req.json();
+      const { nome, senha } = body;
+      const email = normEmail(body.email);
+      if (!nome) return c.json({ error: 'Nome é obrigatório' }, 400);
+      if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return c.json({ error: 'E-mail inválido' }, 400);
+      if (typeof senha !== 'string' || senha.length < SENHA_MIN) return c.json({ error: `A senha deve ter pelo menos ${SENHA_MIN} caracteres` }, 400);
+      if (await db.prepare("SELECT id FROM usuarios WHERE LOWER(email) = ?").get(email)) return c.json({ error: 'E-mail já cadastrado' }, 400);
+      const r = await db.prepare("INSERT INTO usuarios (empresa_id, rede_id, nome, email, senha, perfil, super_admin, primeiro_acesso) VALUES (NULL, ?, ?, ?, ?, 'secretaria', 0, 1)")
+        .run(redeId, nome, email, bcrypt.hashSync(senha, 10));
+      return c.json({ id: r.lastInsertRowid });
+    });
+
+    app.put('/api/redes/:id/usuarios/:usuarioId', auth, superOnly, async (c) => {
+      const db = new DBWrapper(c.env.DB);
+      const { status } = await c.req.json();
+      if (!['ativo', 'inativo'].includes(status)) return c.json({ error: 'Status inválido' }, 400);
+      await db.prepare("UPDATE usuarios SET status = ?, token_version = COALESCE(token_version, 0) + 1 WHERE id = ? AND rede_id = ? AND perfil = 'secretaria'")
+        .run(status, toInt(c.req.param('usuarioId')), toInt(c.req.param('id')));
       return c.json({ success: true });
     });
 
