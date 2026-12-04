@@ -433,12 +433,15 @@ const Login = ({ addToast }: { addToast: (m: string, t?: any) => void }) => {
       } else {
         localStorage.setItem('token', res.data.token);
         localStorage.setItem('user', JSON.stringify(res.data.user));
-        localStorage.setItem('activeEmpresaId', res.data.user.empresa_id.toString());
+        // Super admin ou secretaria da rede podem não ter escola: a escola em foco é escolhida depois
+        if (res.data.user.empresa_id) localStorage.setItem('activeEmpresaId', String(res.data.user.empresa_id));
+        else localStorage.removeItem('activeEmpresaId');
         addToast('Bem-vindo ao sistema!', 'success');
         navigate('/dashboard');
       }
-    } catch (err) {
-      addToast('Credenciais inválidas ou erro no servidor', 'error');
+    } catch (err: any) {
+      // Mostra a mensagem do servidor (senha errada, bloqueio por tentativas, erro interno)
+      addToast(err.response?.data?.error || 'Não foi possível conectar ao servidor', 'error');
     } finally {
       setLoading(false);
     }
@@ -468,8 +471,8 @@ const Login = ({ addToast }: { addToast: (m: string, t?: any) => void }) => {
       localStorage.removeItem('tempUser');
       addToast('Senha alterada com sucesso!', 'success');
       navigate('/dashboard');
-    } catch (err) {
-      addToast('Erro ao alterar senha', 'error');
+    } catch (err: any) {
+      addToast(err.response?.data?.error || 'Erro ao alterar senha', 'error');
     } finally {
       setLoading(false);
     }
