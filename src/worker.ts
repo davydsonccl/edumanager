@@ -431,7 +431,12 @@ const CAMPOS_INEP_FUNCIONARIO = ['id_inep', 'data_nascimento', 'sexo', 'cor_raca
 const atualizarCamposPresentes = async (db: DBWrapper, tabela: 'empresas' | 'turmas' | 'funcionarios', id: any, empresaId: any, data: any, campos: string[]) => {
   const presentes = campos.filter(k => data && k in data);
   if (presentes.length === 0 || !id) return;
-  const valores = presentes.map(k => (data[k] === '' || data[k] === undefined ? null : String(data[k]).slice(0, 200)));
+  const valores = presentes.map(k => {
+    const v = data[k];
+    if (v === null || v === undefined) return null;
+    const t = String(v).trim();
+    return t === '' || t === 'null' || t === 'undefined' ? null : t.slice(0, 200);
+  });
   const filtroEscola = tabela === 'empresas' ? '' : ' AND empresa_id = ?';
   await db.prepare(`UPDATE ${tabela} SET ${presentes.map(k => `${k} = ?`).join(', ')} WHERE id = ?${filtroEscola}`)
     .run(...valores, toInt(id), ...(tabela === 'empresas' ? [] : [empresaId]));
@@ -844,7 +849,10 @@ CREATE TABLE IF NOT EXISTS solicitacoes_financeiras (
       ...['codigo_inep', 'etapa_educacenso', 'tipo_atendimento', 'tipo_mediacao']
         .map(col => `ALTER TABLE turmas ADD COLUMN ${col} TEXT`),
       ...['id_inep', 'data_nascimento', 'sexo', 'cor_raca', 'escolaridade', 'funcao_educacenso', 'tipo_vinculo']
-        .map(col => `ALTER TABLE funcionarios ADD COLUMN ${col} TEXT`)
+        .map(col => `ALTER TABLE funcionarios ADD COLUMN ${col} TEXT`),
+      // Corrige campos Educacenso que foram gravados com o texto "null"
+      ...([['empresas', CAMPOS_INEP_ESCOLA], ['turmas', CAMPOS_INEP_TURMA], ['funcionarios', CAMPOS_INEP_FUNCIONARIO]] as [string, string[]][])
+        .flatMap(([tabela, campos]) => campos.map(col => `UPDATE ${tabela} SET ${col} = NULL WHERE ${col} IN ('null', 'undefined', '')`))
     ];
 
     for (const m of migrations) {
