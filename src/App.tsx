@@ -53,7 +53,10 @@ import {
   CheckCircle,
   AlertCircle,
   Info,
-  Lock
+  Lock,
+  Network,
+  History,
+  ClipboardList
 } from 'lucide-react';
 
 const toBase64 = (file: File): Promise<string> => new Promise((resolve, reject) => {
@@ -162,6 +165,19 @@ const Layout = ({ children }: { children: React.ReactNode }) => {
         })
         .catch(() => setLoadingPerms(false));
       
+      if (user.perfil === 'secretaria' && !user.super_admin) {
+        api.get('/rede/escolas')
+          .then(res => {
+            setTodasEmpresas(res.data || []);
+            if (!activeEmpresaId && res.data && res.data.length > 0) {
+              const firstId = res.data[0].id.toString();
+              localStorage.setItem('activeEmpresaId', firstId);
+              setActiveEmpresaId(firstId);
+            }
+          })
+          .catch(err => console.error('Erro ao buscar escolas da rede:', err));
+      }
+
       if (user.super_admin) {
         api.get('/todas-empresas')
           .then(res => {
@@ -189,10 +205,14 @@ const Layout = ({ children }: { children: React.ReactNode }) => {
   const isAdmin = user.perfil === 'admin';
   const isSuperAdmin = !!user.super_admin;
   const isProfessor = user.perfil === 'professor';
+  const isSecretariaRede = user.perfil === 'secretaria' && !isSuperAdmin;
+  // Secretaria da rede consulta as telas de gestão da escola em foco (somente leitura)
+  const TELAS_SECRETARIA = ['Painel', 'Alunos', 'Acadêmico', 'Funcionários', 'Transferências', 'Relatórios', 'Educacenso', 'Auditoria'];
 
   const hasAccess = (tela: string) => {
     if (isSuperAdmin) return true;
     if (isAdmin) return true;
+    if (isSecretariaRede) return TELAS_SECRETARIA.includes(tela);
     const perm = userPerms.find(p => p.tela === tela);
     return perm?.pode_acessar === 1;
   };
@@ -246,7 +266,7 @@ const Layout = ({ children }: { children: React.ReactNode }) => {
           </h1>
         </div>
 
-        {isSuperAdmin && (
+        {(isSuperAdmin || isSecretariaRede) && (
           <div className="mb-8 px-2">
             <div className="p-4 rounded-2xl bg-white/5 border border-white/10">
               <label className="block text-[10px] font-bold text-amber-500 uppercase mb-3 tracking-widest">Unidade em Foco</label>
@@ -268,6 +288,7 @@ const Layout = ({ children }: { children: React.ReactNode }) => {
         <nav className="flex flex-col gap-2 flex-1 overflow-y-auto pr-2 custom-scrollbar mt-12 lg:mt-0">
           {hasAccess('Painel') && <SidebarItem to="/dashboard" icon={LayoutDashboard} label="Painel" active={location.pathname === '/dashboard'} isSuperAdmin={isSuperAdmin} />}
           {isSuperAdmin && <SidebarItem to="/escolas" icon={School} label="Escolas" active={location.pathname === '/escolas'} isSuperAdmin={isSuperAdmin} />}
+          {(isSuperAdmin || isSecretariaRede) && <SidebarItem to="/rede" icon={Network} label="Rede de Ensino" active={location.pathname === '/rede'} isSuperAdmin={isSuperAdmin} />}
           
           {hasAccess('Mural do Aluno') && !isAdmin && !isSuperAdmin && (
             <SidebarItem to="/mural" icon={BookOpen} label="Mural do Aluno" active={location.pathname === '/mural'} isSuperAdmin={isSuperAdmin} />
@@ -283,6 +304,8 @@ const Layout = ({ children }: { children: React.ReactNode }) => {
           {hasAccess('Secretaria') && <SidebarItem to="/secretaria" icon={FileText} label="Secretaria" active={location.pathname === '/secretaria'} isSuperAdmin={isSuperAdmin} />}
           {hasAccess('Relatórios') && <SidebarItem to="/relatorios" icon={BarChartIcon} label="Relatórios" active={location.pathname === '/relatorios'} isSuperAdmin={isSuperAdmin} />}
           {hasAccess('Transferências') && <SidebarItem to="/transferencias" icon={ArrowRightLeft} label="Transferências" active={location.pathname === '/transferencias'} isSuperAdmin={isSuperAdmin} />}
+          {hasAccess('Educacenso') && <SidebarItem to="/educacenso" icon={ClipboardList} label="Educacenso" active={location.pathname === '/educacenso'} isSuperAdmin={isSuperAdmin} />}
+          {hasAccess('Auditoria') && <SidebarItem to="/auditoria" icon={History} label="Registro de Alterações" active={location.pathname === '/auditoria'} isSuperAdmin={isSuperAdmin} />}
           {hasAccess('Acesso') && <SidebarItem to="/controle-acesso" icon={ShieldCheck} label="Acesso" active={location.pathname === '/controle-acesso'} isSuperAdmin={isSuperAdmin} />}
           {hasAccess('Configurações') && <SidebarItem to="/configuracoes" icon={SettingsIcon} label="Configurações" active={location.pathname === '/configuracoes'} isSuperAdmin={isSuperAdmin} />}
         </nav>
@@ -295,7 +318,7 @@ const Layout = ({ children }: { children: React.ReactNode }) => {
             <div className="flex flex-col overflow-hidden">
               <span className={cn("text-sm font-semibold truncate", isSuperAdmin ? "text-white" : "text-slate-800")}>{user.nome}</span>
               <span className={cn("text-xs capitalize", isSuperAdmin ? "text-amber-500 font-bold" : "text-slate-500")}>
-                {isSuperAdmin ? 'Administrador Master' : user.perfil}
+                {isSuperAdmin ? 'Administrador Master' : isSecretariaRede ? 'Secretaria da Rede' : user.perfil}
               </span>
             </div>
           </div>
@@ -1375,8 +1398,8 @@ const Academic = () => {
       try {
         await api.delete(`/cursos/${id}`);
         fetchData();
-      } catch (err) {
-        alert('Erro ao excluir curso');
+      } catch (err: any) {
+        alert(err.response?.data?.error || 'Erro ao excluir curso');
       }
     }
   };
@@ -1386,8 +1409,8 @@ const Academic = () => {
       try {
         await api.delete(`/disciplinas/${id}`);
         fetchData();
-      } catch (err) {
-        alert('Erro ao excluir disciplina');
+      } catch (err: any) {
+        alert(err.response?.data?.error || 'Erro ao excluir disciplina');
       }
     }
   };
@@ -1397,8 +1420,8 @@ const Academic = () => {
       try {
         await api.delete(`/turmas/${id}`);
         fetchData();
-      } catch (err) {
-        alert('Erro ao excluir turma');
+      } catch (err: any) {
+        alert(err.response?.data?.error || 'Erro ao excluir turma');
       }
     }
   };
@@ -1676,6 +1699,12 @@ const Academic = () => {
                 )}
                 {activeTab === 'turmas' && (
                   <>
+                    <div className="grid grid-cols-2 gap-4">
+                      <CampoSelect label="Etapa de ensino (Educacenso)" value={formData.etapa_educacenso} onChange={v => setFormData({ ...formData, etapa_educacenso: v })} opcoes={EDU_ETAPAS} />
+                      <CampoSelect label="Mediação didático-pedagógica" value={formData.tipo_mediacao} onChange={v => setFormData({ ...formData, tipo_mediacao: v })} opcoes={EDU_MEDIACAO} />
+                      <CampoSelect label="Tipo de atendimento" value={formData.tipo_atendimento} onChange={v => setFormData({ ...formData, tipo_atendimento: v })} opcoes={EDU_ATENDIMENTO} />
+                      <CampoTexto label="Código INEP da turma" value={formData.codigo_inep} onChange={v => setFormData({ ...formData, codigo_inep: v.replace(/\D/g, '') })} placeholder="Gerado pelo Educacenso" />
+                    </div>
                     <div className="grid grid-cols-2 gap-4">
                       <div>
                         <label className="block text-sm font-bold text-slate-700 mb-2">Ano Letivo</label>
@@ -3414,6 +3443,24 @@ const Settings = () => {
             </div>
             <div className="col-span-2 pt-4 border-t border-slate-100 mt-4">
               <h3 className="text-lg font-bold text-slate-800 mb-4 flex items-center gap-2">
+                <ClipboardList size={18} className="text-indigo-600" />
+                Dados do Censo Escolar (Educacenso)
+              </h3>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                <CampoTexto label="Código INEP da escola (8 dígitos)" value={empresa.codigo_inep} onChange={v => setEmpresa({ ...empresa, codigo_inep: v.replace(/\D/g, '').slice(0, 8) })} />
+                <CampoSelect label="Dependência administrativa" value={empresa.dependencia_administrativa} onChange={v => setEmpresa({ ...empresa, dependencia_administrativa: v })} opcoes={['Municipal', 'Estadual', 'Federal', 'Privada']} />
+                <CampoSelect label="Localização" value={empresa.localizacao} onChange={v => setEmpresa({ ...empresa, localizacao: v })} opcoes={['Urbana', 'Rural']} />
+                <CampoSelect label="Situação de funcionamento" value={empresa.situacao_funcionamento} onChange={v => setEmpresa({ ...empresa, situacao_funcionamento: v })} opcoes={['Em atividade', 'Paralisada', 'Extinta']} />
+                <CampoTexto label="Município" value={empresa.municipio} onChange={v => setEmpresa({ ...empresa, municipio: v })} />
+                <div className="grid grid-cols-3 gap-3">
+                  <CampoSelect label="UF" value={empresa.uf} onChange={v => setEmpresa({ ...empresa, uf: v })} opcoes={EDU_UFS} />
+                  <div className="col-span-2"><CampoTexto label="Código IBGE do município" value={empresa.codigo_municipio_ibge} onChange={v => setEmpresa({ ...empresa, codigo_municipio_ibge: v.replace(/\D/g, '').slice(0, 7) })} /></div>
+                </div>
+                <CampoTexto label="CEP" value={empresa.cep} onChange={v => setEmpresa({ ...empresa, cep: v })} />
+              </div>
+            </div>
+            <div className="col-span-2 pt-4 border-t border-slate-100 mt-4">
+              <h3 className="text-lg font-bold text-slate-800 mb-4 flex items-center gap-2">
                 <MessageSquare size={18} className="text-indigo-600" />
                 Mensagens de Cobrança (Templates)
               </h3>
@@ -3604,6 +3651,61 @@ const Settings = () => {
     </div>
   );
 };
+// --- Campos do Educacenso (opções) ---
+const EDU_SEXO = ['Masculino', 'Feminino'];
+const EDU_COR_RACA = ['Não declarada', 'Branca', 'Preta', 'Parda', 'Amarela', 'Indígena'];
+const EDU_NACIONALIDADE = ['Brasileira', 'Brasileira - nascido no exterior ou naturalizado', 'Estrangeira'];
+const EDU_LOCALIZACAO_DIF = ['Não está em área de localização diferenciada', 'Área de assentamento', 'Terra indígena', 'Comunidade remanescente de quilombos', 'Povos e comunidades tradicionais'];
+const EDU_DEFICIENCIAS = ['Cegueira', 'Baixa visão', 'Visão monocular', 'Surdez', 'Deficiência auditiva', 'Surdocegueira', 'Deficiência física', 'Deficiência intelectual', 'Transtorno do espectro autista', 'Altas habilidades/superdotação'];
+const EDU_RECURSOS = ['Auxílio ledor', 'Auxílio transcrição', 'Guia-intérprete', 'Tradutor-intérprete de Libras', 'Leitura labial', 'Prova ampliada (fonte 18)', 'Prova superampliada (fonte 24)', 'CD com áudio para deficiente visual', 'Prova de Língua Portuguesa como segunda língua para surdos', 'Prova em vídeo em Libras', 'Material didático e prova em Braille', 'Tempo adicional', 'Nenhum'];
+const EDU_VEICULOS = ['Rodoviário - Vans/Kombis', 'Rodoviário - Micro-ônibus', 'Rodoviário - Ônibus', 'Rodoviário - Bicicleta', 'Rodoviário - Tração animal', 'Rodoviário - Outro', 'Aquaviário - até 5 alunos', 'Aquaviário - 5 a 15 alunos', 'Aquaviário - 15 a 35 alunos', 'Aquaviário - acima de 35 alunos'];
+const EDU_UFS = ['AC', 'AL', 'AP', 'AM', 'BA', 'CE', 'DF', 'ES', 'GO', 'MA', 'MT', 'MS', 'MG', 'PA', 'PB', 'PR', 'PE', 'PI', 'RJ', 'RN', 'RS', 'RO', 'RR', 'SC', 'SP', 'SE', 'TO'];
+const EDU_ESCOLARIDADE = ['Não concluiu o ensino fundamental', 'Ensino fundamental', 'Ensino médio', 'Ensino superior'];
+const EDU_FUNCAO = ['Docente', 'Auxiliar/assistente educacional', 'Profissional/monitor de atividade complementar', 'Tradutor e intérprete de Libras', 'Docente titular (EAD)', 'Docente tutor (EAD)', 'Guia-intérprete', 'Profissional de apoio escolar para alunos com deficiência', 'Instrutor da educação profissional', 'Diretor(a)', 'Secretário(a) escolar', 'Coordenador(a) pedagógico(a)', 'Outro profissional'];
+const EDU_VINCULO = ['Concursado/efetivo/estável', 'Contrato temporário', 'Contrato terceirizado', 'Contrato CLT'];
+const EDU_ETAPAS = ['Educação infantil - Creche (0 a 3 anos)', 'Educação infantil - Pré-escola (4 e 5 anos)', 'Ensino fundamental - 1º ano', 'Ensino fundamental - 2º ano', 'Ensino fundamental - 3º ano', 'Ensino fundamental - 4º ano', 'Ensino fundamental - 5º ano', 'Ensino fundamental - 6º ano', 'Ensino fundamental - 7º ano', 'Ensino fundamental - 8º ano', 'Ensino fundamental - 9º ano', 'Ensino fundamental - Multietapa', 'Ensino médio - 1ª série', 'Ensino médio - 2ª série', 'Ensino médio - 3ª série', 'Ensino médio - 4ª série', 'Ensino médio - Não seriado', 'EJA - Ensino fundamental', 'EJA - Ensino médio', 'Educação profissional', 'Outra'];
+const EDU_MEDIACAO = ['Presencial', 'Semipresencial', 'Educação a distância (EAD)'];
+const EDU_ATENDIMENTO = ['Escolarização', 'Atividade complementar', 'Atendimento educacional especializado (AEE)'];
+
+const listaDoBanco = (v: any): string[] => {
+  if (Array.isArray(v)) return v;
+  try { const x = JSON.parse(v || '[]'); return Array.isArray(x) ? x : []; } catch { return []; }
+};
+
+const CampoTexto = ({ label, value, onChange, placeholder, type = 'text' }: { label: string; value: any; onChange: (v: string) => void; placeholder?: string; type?: string }) => (
+  <div>
+    <label className="block text-sm font-bold text-slate-700 mb-2">{label}</label>
+    <input type={type} value={value || ''} onChange={e => onChange(e.target.value)} placeholder={placeholder}
+      className="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-indigo-500 outline-none" />
+  </div>
+);
+
+const CampoSelect = ({ label, value, onChange, opcoes }: { label: string; value: any; onChange: (v: string) => void; opcoes: string[] }) => (
+  <div>
+    <label className="block text-sm font-bold text-slate-700 mb-2">{label}</label>
+    <select value={value || ''} onChange={e => onChange(e.target.value)}
+      className="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-indigo-500 outline-none bg-white">
+      <option value="">Selecione</option>
+      {value && !opcoes.includes(value) && <option value={value}>{value}</option>}
+      {opcoes.map(o => <option key={o} value={o}>{o}</option>)}
+    </select>
+  </div>
+);
+
+const CheckLista = ({ titulo, opcoes, valor, onChange }: { titulo: string; opcoes: string[]; valor: string[]; onChange: (v: string[]) => void }) => (
+  <div>
+    <div className="text-xs font-bold uppercase text-slate-500 mb-2">{titulo}</div>
+    <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+      {opcoes.map(o => (
+        <label key={o} className="flex items-center gap-2 text-sm text-slate-700">
+          <input type="checkbox" checked={valor.includes(o)} onChange={e => onChange(e.target.checked ? [...valor, o] : valor.filter(x => x !== o))} className="w-4 h-4" />
+          {o}
+        </label>
+      ))}
+    </div>
+  </div>
+);
+
 const Alunos = () => {
   const [alunos, setAlunos] = useState<any[]>([]);
   const [turmas, setTurmas] = useState<any[]>([]);
@@ -3613,6 +3715,7 @@ const Alunos = () => {
   const [activeFormTab, setActiveFormTab] = useState('pessoal');
   const [loading, setLoading] = useState(false);
   const [escolaAtual, setEscolaAtual] = useState<any>(null);
+  const [historicoAluno, setHistoricoAluno] = useState<any>(null);
   
   const [formData, setFormData] = useState<any>({
     nome: '',
@@ -3651,7 +3754,7 @@ const Alunos = () => {
     pais_origem: 'Brasil',
     municipio_nascimento: '',
     zona_residencial: 'Urbana',
-    localizacao_diferenciada: 'Não se aplica'
+    localizacao_diferenciada: 'Não está em área de localização diferenciada'
   });
 
   const healthProblemsList = [
@@ -3722,7 +3825,7 @@ const Alunos = () => {
         email_responsavel: '',
         matricula: '', nis: '', cor_raca: '', deficiencia: false, deficiencia_tipo: '',
         nacionalidade: 'Brasileira', certidao_nascimento: '', pais_origem: 'Brasil', municipio_nascimento: '',
-        zona_residencial: 'Urbana', localizacao_diferenciada: 'Não se aplica'
+        zona_residencial: 'Urbana', localizacao_diferenciada: 'Não está em área de localização diferenciada'
       });
       fetchAlunos();
     } catch (err: any) {
@@ -3745,8 +3848,8 @@ const Alunos = () => {
       try {
         await api.delete(`/alunos/${id}`);
         fetchAlunos();
-      } catch (err) {
-        alert('Erro ao excluir aluno');
+      } catch (err: any) {
+        alert(err.response?.data?.error || 'Erro ao excluir aluno');
       }
     }
   };
@@ -3944,6 +4047,9 @@ const Alunos = () => {
                         <button onClick={() => generateDeclaracaoEscolaridade(aluno)} className="p-2 rounded-xl text-amber-600 hover:bg-amber-50 transition-all" title="Declaração de Escolaridade">
                           <FileText size={18} />
                         </button>
+                        <button onClick={() => setHistoricoAluno(aluno)} className="p-2 rounded-xl text-slate-600 hover:bg-slate-100 transition-all" title="Vida escolar (matrículas)">
+                          <History size={18} />
+                        </button>
                         <Link to={`/boletim/${aluno.id}`} className="p-2 rounded-xl text-indigo-600 hover:bg-indigo-50 transition-all" title="Ver Boletim">
                           <BookOpen size={18} />
                         </Link>
@@ -3968,7 +4074,12 @@ const Alunos = () => {
                             setFormData({
                               ...aluno,
                               ...whatsappParts,
-                              problemas_saude: typeof aluno.problemas_saude === 'string' ? JSON.parse(aluno.problemas_saude) : (aluno.problemas_saude || [])
+                              problemas_saude: typeof aluno.problemas_saude === 'string' ? JSON.parse(aluno.problemas_saude) : (aluno.problemas_saude || []),
+                              deficiencias: listaDoBanco(aluno.deficiencias),
+                              recursos_avaliacao: listaDoBanco(aluno.recursos_avaliacao),
+                              transporte_veiculos: listaDoBanco(aluno.transporte_veiculos),
+                              deficiencia: !!aluno.deficiencia,
+                              transporte_escolar: !!aluno.transporte_escolar
                             });
                             setShowModal(true); 
                           }}
@@ -3992,6 +4103,8 @@ const Alunos = () => {
           </table>
         </div>
       </div>
+
+      {historicoAluno && <HistoricoMatriculas aluno={historicoAluno} onClose={() => setHistoricoAluno(null)} onChange={fetchAlunos} />}
 
       <AnimatePresence>
         {showModal && (
@@ -4194,113 +4307,49 @@ const Alunos = () => {
 
                 {activeFormTab === 'educacenso' && (
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-                    <div>
-                      <label className="block text-sm font-bold text-slate-700 mb-2">NIS (PIS/PASEP)</label>
-                      <input
-                        type="text"
-                        value={formData.nis || ''}
-                        onChange={(e) => setFormData({ ...formData, nis: e.target.value })}
-                        className="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-indigo-500 outline-none"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-sm font-bold text-slate-700 mb-2">Cor / Raça</label>
-                      <select
-                        value={formData.cor_raca || ''}
-                        onChange={(e) => setFormData({ ...formData, cor_raca: e.target.value })}
-                        className="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-indigo-500 outline-none bg-white"
-                      >
-                        <option value="">Selecione</option>
-                        <option value="Branca">Branca</option>
-                        <option value="Preta">Preta</option>
-                        <option value="Parda">Parda</option>
-                        <option value="Amarela">Amarela</option>
-                        <option value="Indígena">Indígena</option>
-                        <option value="Não declarado">Não declarado</option>
-                      </select>
-                    </div>
-                    <div>
-                      <label className="block text-sm font-bold text-slate-700 mb-2">Certidão de Nascimento</label>
-                      <input
-                        type="text"
-                        value={formData.certidao_nascimento || ''}
-                        onChange={(e) => setFormData({ ...formData, certidao_nascimento: e.target.value })}
-                        className="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-indigo-500 outline-none"
-                        placeholder="Termo, Livro, Folha..."
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-sm font-bold text-slate-700 mb-2">Nacionalidade</label>
-                      <input
-                        type="text"
-                        value={formData.nacionalidade || ''}
-                        onChange={(e) => setFormData({ ...formData, nacionalidade: e.target.value })}
-                        className="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-indigo-500 outline-none"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-sm font-bold text-slate-700 mb-2">País de Origem</label>
-                      <input
-                        type="text"
-                        value={formData.pais_origem || ''}
-                        onChange={(e) => setFormData({ ...formData, pais_origem: e.target.value })}
-                        className="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-indigo-500 outline-none"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-sm font-bold text-slate-700 mb-2">Município de Nascimento</label>
-                      <input
-                        type="text"
-                        value={formData.municipio_nascimento || ''}
-                        onChange={(e) => setFormData({ ...formData, municipio_nascimento: e.target.value })}
-                        className="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-indigo-500 outline-none"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-sm font-bold text-slate-700 mb-2">Zona Residencial</label>
-                      <select
-                        value={formData.zona_residencial || ''}
-                        onChange={(e) => setFormData({ ...formData, zona_residencial: e.target.value })}
-                        className="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-indigo-500 outline-none bg-white"
-                      >
-                        <option value="Urbana">Urbana</option>
-                        <option value="Rural">Rural</option>
-                      </select>
-                    </div>
-                    <div className="flex items-center gap-3 pt-8">
-                      <input
-                        type="checkbox"
-                        id="deficiencia"
-                        checked={formData.deficiencia || false}
-                        onChange={(e) => setFormData({ ...formData, deficiencia: e.target.checked })}
-                        className="w-5 h-5 text-indigo-600 rounded focus:ring-indigo-500"
-                      />
-                      <label htmlFor="deficiencia" className="text-sm font-bold text-slate-700">Possui Deficiência / TGD / Altas Habilidades</label>
-                    </div>
-                    {formData.deficiencia && (
-                      <div>
-                        <label className="block text-sm font-bold text-slate-700 mb-2">Tipo de Deficiência</label>
-                        <input
-                          type="text"
-                          value={formData.deficiencia_tipo || ''}
-                          onChange={(e) => setFormData({ ...formData, deficiencia_tipo: e.target.value })}
-                          className="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-indigo-500 outline-none"
-                          placeholder="Ex: Autismo, Deficiência Visual..."
-                        />
+                    <CampoTexto label="Código INEP do aluno (ID, 12 dígitos)" value={formData.id_inep} onChange={v => setFormData({ ...formData, id_inep: v.replace(/\D/g, '').slice(0, 12) })} placeholder="Gerado pelo Educacenso" />
+                    <CampoTexto label="Nome social" value={formData.nome_social} onChange={v => setFormData({ ...formData, nome_social: v })} />
+                    <CampoSelect label="Sexo" value={formData.sexo} onChange={v => setFormData({ ...formData, sexo: v })} opcoes={EDU_SEXO} />
+                    <CampoSelect label="Cor / Raça" value={formData.cor_raca} onChange={v => setFormData({ ...formData, cor_raca: v })} opcoes={EDU_COR_RACA} />
+                    <CampoSelect label="Nacionalidade" value={formData.nacionalidade} onChange={v => setFormData({ ...formData, nacionalidade: v })} opcoes={EDU_NACIONALIDADE} />
+                    {formData.nacionalidade !== 'Brasileira' && formData.nacionalidade ? (
+                      <CampoTexto label="País de nacionalidade" value={formData.pais_origem} onChange={v => setFormData({ ...formData, pais_origem: v })} />
+                    ) : (
+                      <div className="grid grid-cols-3 gap-3">
+                        <CampoSelect label="UF nasc." value={formData.uf_nascimento} onChange={v => setFormData({ ...formData, uf_nascimento: v })} opcoes={EDU_UFS} />
+                        <div className="col-span-2"><CampoTexto label="Município de nascimento" value={formData.municipio_nascimento} onChange={v => setFormData({ ...formData, municipio_nascimento: v })} /></div>
                       </div>
                     )}
-                    <div className="md:col-span-2">
-                      <label className="block text-sm font-bold text-slate-700 mb-2">Localização Diferenciada</label>
-                      <select
-                        value={formData.localizacao_diferenciada || ''}
-                        onChange={(e) => setFormData({ ...formData, localizacao_diferenciada: e.target.value })}
-                        className="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-indigo-500 outline-none bg-white"
-                      >
-                        <option value="Não se aplica">Não se aplica</option>
-                        <option value="Área de assentamento">Área de assentamento</option>
-                        <option value="Terra indígena">Terra indígena</option>
-                        <option value="Área remanescente de quilombo">Área remanescente de quilombo</option>
-                      </select>
+                    <CampoTexto label="NIS (PIS/PASEP)" value={formData.nis} onChange={v => setFormData({ ...formData, nis: v })} />
+                    <CampoTexto label="Certidão de nascimento (matrícula)" value={formData.certidao_nascimento} onChange={v => setFormData({ ...formData, certidao_nascimento: v })} placeholder="32 dígitos do modelo novo" />
+                    <CampoSelect label="Zona de residência" value={formData.zona_residencial} onChange={v => setFormData({ ...formData, zona_residencial: v })} opcoes={['Urbana', 'Rural']} />
+                    <CampoSelect label="Localização diferenciada de residência" value={formData.localizacao_diferenciada} onChange={v => setFormData({ ...formData, localizacao_diferenciada: v })} opcoes={EDU_LOCALIZACAO_DIF} />
+
+                    <div className="md:col-span-2 p-5 rounded-2xl border border-slate-200 space-y-4">
+                      <label className="flex items-center gap-3 text-sm font-bold text-slate-700">
+                        <input type="checkbox" checked={!!formData.deficiencia} onChange={e => setFormData({ ...formData, deficiencia: e.target.checked })} className="w-5 h-5" />
+                        Aluno com deficiência, transtorno do espectro autista ou altas habilidades/superdotação
+                      </label>
+                      {formData.deficiencia && (
+                        <>
+                          <CheckLista titulo="Tipo" opcoes={EDU_DEFICIENCIAS} valor={formData.deficiencias || []} onChange={v => setFormData({ ...formData, deficiencias: v })} />
+                          <CheckLista titulo="Recursos necessários para avaliações do INEP" opcoes={EDU_RECURSOS} valor={formData.recursos_avaliacao || []} onChange={v => setFormData({ ...formData, recursos_avaliacao: v })} />
+                          <CampoTexto label="Observações" value={formData.deficiencia_tipo} onChange={v => setFormData({ ...formData, deficiencia_tipo: v })} />
+                        </>
+                      )}
+                    </div>
+
+                    <div className="md:col-span-2 p-5 rounded-2xl border border-slate-200 space-y-4">
+                      <label className="flex items-center gap-3 text-sm font-bold text-slate-700">
+                        <input type="checkbox" checked={!!formData.transporte_escolar} onChange={e => setFormData({ ...formData, transporte_escolar: e.target.checked })} className="w-5 h-5" />
+                        Utiliza transporte escolar público
+                      </label>
+                      {formData.transporte_escolar && (
+                        <>
+                          <CampoSelect label="Poder público responsável" value={formData.transporte_poder_publico} onChange={v => setFormData({ ...formData, transporte_poder_publico: v })} opcoes={['Municipal', 'Estadual']} />
+                          <CheckLista titulo="Tipo de veículo" opcoes={EDU_VEICULOS} valor={formData.transporte_veiculos || []} onChange={v => setFormData({ ...formData, transporte_veiculos: v })} />
+                        </>
+                      )}
                     </div>
                   </div>
                 )}
@@ -5097,6 +5146,18 @@ const Funcionarios = () => {
                     className="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-indigo-500 outline-none"
                   />
                 </div>
+                <div className="col-span-2 p-5 rounded-2xl border border-slate-200">
+                  <div className="text-xs font-bold uppercase text-slate-500 mb-4">Dados para o Educacenso</div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <CampoTexto label="Data de nascimento" type="date" value={formData.data_nascimento} onChange={v => setFormData({ ...formData, data_nascimento: v })} />
+                    <CampoTexto label="Código INEP do profissional" value={formData.id_inep} onChange={v => setFormData({ ...formData, id_inep: v.replace(/\D/g, '').slice(0, 12) })} />
+                    <CampoSelect label="Sexo" value={formData.sexo} onChange={v => setFormData({ ...formData, sexo: v })} opcoes={EDU_SEXO} />
+                    <CampoSelect label="Cor / Raça" value={formData.cor_raca} onChange={v => setFormData({ ...formData, cor_raca: v })} opcoes={EDU_COR_RACA} />
+                    <CampoSelect label="Escolaridade" value={formData.escolaridade} onChange={v => setFormData({ ...formData, escolaridade: v })} opcoes={EDU_ESCOLARIDADE} />
+                    <CampoSelect label="Função exercida na escola" value={formData.funcao_educacenso} onChange={v => setFormData({ ...formData, funcao_educacenso: v })} opcoes={EDU_FUNCAO} />
+                    <CampoSelect label="Tipo de vínculo" value={formData.tipo_vinculo} onChange={v => setFormData({ ...formData, tipo_vinculo: v })} opcoes={EDU_VINCULO} />
+                  </div>
+                </div>
                 <div className="col-span-2 grid grid-cols-3 gap-4">
                   <div>
                     <label className="block text-sm font-bold text-slate-700 mb-2">CEP</label>
@@ -5385,6 +5446,8 @@ const ControleAcesso = ({ addToast }: { addToast: (m: string, t?: any) => void }
     { id: 'Transferências', label: 'Gestão de Transferências' },
     { id: 'Acesso', label: 'Controle de Acesso' },
     { id: 'Relatórios', label: 'Relatórios' },
+    { id: 'Educacenso', label: 'Educacenso (pendências e exportação)' },
+    { id: 'Auditoria', label: 'Registro de Alterações' },
     { id: 'Configurações', label: 'Configurações do Sistema' }
   ];
 
@@ -7520,16 +7583,90 @@ const Transferencias = () => {
   );
 };
 
+// Redes de ensino e usuários da secretaria da rede (super admin)
+const RedesAdmin = ({ redes, onChange }: { redes: any[]; onChange: () => void }) => {
+  const [novaRede, setNovaRede] = useState('');
+  const [aberta, setAberta] = useState<number | null>(null);
+  const [usuarios, setUsuarios] = useState<any[]>([]);
+  const [novoUsuario, setNovoUsuario] = useState<any>({});
+
+  const abrir = async (id: number) => {
+    if (aberta === id) { setAberta(null); return; }
+    setAberta(id); setNovoUsuario({});
+    setUsuarios((await api.get(`/redes/${id}/usuarios`)).data);
+  };
+  const criarRede = async () => {
+    if (!novaRede.trim()) return;
+    try { await api.post('/redes', { nome: novaRede.trim() }); setNovaRede(''); onChange(); }
+    catch (e: any) { alert(e.response?.data?.error || 'Erro ao criar rede'); }
+  };
+  const criarUsuario = async (redeId: number) => {
+    try {
+      await api.post(`/redes/${redeId}/usuarios`, novoUsuario);
+      setNovoUsuario({});
+      setUsuarios((await api.get(`/redes/${redeId}/usuarios`)).data);
+    } catch (e: any) { alert(e.response?.data?.error || 'Erro ao criar usuário'); }
+  };
+  const alternarStatus = async (redeId: number, u: any) => {
+    await api.put(`/redes/${redeId}/usuarios/${u.id}`, { status: u.status === 'ativo' ? 'inativo' : 'ativo' });
+    setUsuarios((await api.get(`/redes/${redeId}/usuarios`)).data);
+  };
+
+  return (
+    <div className="bg-white p-8 rounded-[32px] border border-slate-100 shadow-sm space-y-4">
+      <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+        <div>
+          <h2 className="text-xl font-bold text-slate-800 flex items-center gap-2"><Network size={20} className="text-indigo-600" /> Redes de ensino</h2>
+          <p className="text-sm text-slate-500">Cada escola pertence a uma rede. A secretaria da rede acompanha todas as escolas dela; transferências só acontecem dentro da mesma rede.</p>
+        </div>
+        <div className="flex gap-2">
+          <input value={novaRede} onChange={e => setNovaRede(e.target.value)} placeholder="Nome da nova rede" className="px-4 py-2.5 rounded-xl border border-slate-200" />
+          <button onClick={criarRede} className="px-4 py-2.5 rounded-xl bg-indigo-600 text-white font-bold flex items-center gap-1"><Plus size={16} /> Criar</button>
+        </div>
+      </div>
+      <div className="divide-y divide-slate-100">
+        {redes.map(r => (
+          <div key={r.id} className="py-3">
+            <button onClick={() => abrir(r.id)} className="w-full flex justify-between items-center text-left">
+              <span className="font-bold text-slate-800">{r.nome}</span>
+              <span className="text-sm text-slate-500">{r.escolas} escola(s) · usuários da secretaria <ChevronRight size={14} className={cn("inline transition-transform", aberta === r.id && "rotate-90")} /></span>
+            </button>
+            {aberta === r.id && (
+              <div className="mt-3 p-4 rounded-2xl bg-slate-50 space-y-3">
+                {usuarios.map(u => (
+                  <div key={u.id} className="flex justify-between items-center text-sm">
+                    <span><b>{u.nome}</b> · {u.email}</span>
+                    <button onClick={() => alternarStatus(r.id, u)} className={cn("px-3 py-1 rounded-lg font-bold text-xs", u.status === 'ativo' ? "bg-emerald-100 text-emerald-700" : "bg-slate-200 text-slate-600")}>{u.status === 'ativo' ? 'Ativo (desativar)' : 'Inativo (ativar)'}</button>
+                  </div>
+                ))}
+                {usuarios.length === 0 && <div className="text-sm text-slate-400">Nenhum usuário da secretaria nesta rede.</div>}
+                <div className="grid grid-cols-1 md:grid-cols-4 gap-2 pt-2">
+                  <input placeholder="Nome" value={novoUsuario.nome || ''} onChange={e => setNovoUsuario({ ...novoUsuario, nome: e.target.value })} className="px-3 py-2 rounded-xl border border-slate-200" />
+                  <input placeholder="E-mail" type="email" value={novoUsuario.email || ''} onChange={e => setNovoUsuario({ ...novoUsuario, email: e.target.value })} className="px-3 py-2 rounded-xl border border-slate-200" />
+                  <input placeholder="Senha inicial (8+)" type="password" value={novoUsuario.senha || ''} onChange={e => setNovoUsuario({ ...novoUsuario, senha: e.target.value })} className="px-3 py-2 rounded-xl border border-slate-200" />
+                  <button onClick={() => criarUsuario(r.id)} className="px-3 py-2 rounded-xl bg-indigo-600 text-white font-bold">Criar usuário</button>
+                </div>
+              </div>
+            )}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+};
+
 const Escolas = () => {
   const [escolas, setEscolas] = useState<any[]>([]);
+  const [redes, setRedes] = useState<any[]>([]);
   const [showModal, setShowModal] = useState(false);
   const [formData, setFormData] = useState<any>({});
   const [loading, setLoading] = useState(false);
 
   const fetchData = async () => {
     try {
-      const res = await api.get('/todas-empresas');
+      const [res, redesRes] = await Promise.all([api.get('/todas-empresas'), api.get('/redes')]);
       setEscolas(res.data);
+      setRedes(redesRes.data);
     } catch (err) {
       console.error('Erro ao buscar escolas:', err);
     }
@@ -7553,8 +7690,8 @@ const Escolas = () => {
       setShowModal(false);
       setFormData({});
       fetchData();
-    } catch (err) {
-      alert('Erro ao salvar escola');
+    } catch (err: any) {
+      alert(err.response?.data?.error || 'Erro ao salvar escola');
     } finally {
       setLoading(false);
     }
@@ -7587,6 +7724,8 @@ const Escolas = () => {
         </button>
       </header>
 
+      <RedesAdmin redes={redes} onChange={fetchData} />
+
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
         {escolas.map(e => (
           <div key={e.id} className="bg-white p-8 rounded-[32px] shadow-sm border border-slate-100 hover:shadow-xl hover:shadow-slate-200 transition-all group relative overflow-hidden">
@@ -7602,7 +7741,7 @@ const Escolas = () => {
               <School size={32} />
             </div>
             <h3 className="text-xl font-bold text-slate-800 mb-2">{e.nome}</h3>
-            <p className="text-slate-500 text-sm mb-6">ID: {e.id}</p>
+            <p className="text-slate-500 text-sm mb-6">ID: {e.id}{e.codigo_inep ? ` · INEP ${e.codigo_inep}` : ''}{e.rede_nome ? ` · ${e.rede_nome}` : ''}</p>
             <div className="flex items-center gap-2 text-indigo-600 font-bold text-sm">
               Unidade Ativa
               <ChevronRight size={16} className="group-hover:translate-x-1 transition-transform" />
@@ -7626,6 +7765,14 @@ const Escolas = () => {
                     <label className="block text-sm font-bold text-slate-700 mb-2">Nome da Instituição</label>
                     <input type="text" value={formData.nome || ''} onChange={(e) => setFormData({...formData, nome: e.target.value})} className="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-indigo-500 outline-none" required />
                   </div>
+                  <div>
+                    <label className="block text-sm font-bold text-slate-700 mb-2">Rede de ensino</label>
+                    <select value={formData.rede_id || ''} onChange={(e) => setFormData({ ...formData, rede_id: e.target.value ? parseInt(e.target.value) : undefined })} className="w-full px-4 py-3 rounded-xl border border-slate-200 bg-white">
+                      <option value="">{formData.id ? 'Selecione' : 'Rede principal (padrão)'}</option>
+                      {redes.map(r => <option key={r.id} value={r.id}>{r.nome}</option>)}
+                    </select>
+                  </div>
+                  <CampoTexto label="Código INEP da escola" value={formData.codigo_inep} onChange={v => setFormData({ ...formData, codigo_inep: v.replace(/\D/g, '').slice(0, 8) })} />
                   <div>
                     <label className="block text-sm font-bold text-slate-700 mb-2">CNPJ</label>
                     <input type="text" value={formData.cnpj || ''} onChange={(e) => setFormData({...formData, cnpj: e.target.value})} className="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-indigo-500 outline-none" />
@@ -7690,6 +7837,469 @@ const Escolas = () => {
 
 // --- App Root ---
 
+// --- Rede de ensino (secretaria da rede) ---
+
+const SITUACAO_LABEL: Record<string, string> = {
+  cursando: 'Cursando', aprovado: 'Aprovado', reprovado: 'Reprovado', concluido: 'Concluído', transferido: 'Transferido',
+  abandono: 'Abandono', falecido: 'Falecido', remanejado: 'Remanejado', cancelado: 'Cancelado'
+};
+const TIPO_INGRESSO_LABEL: Record<string, string> = {
+  matricula: 'Matrícula', rematricula: 'Rematrícula', transferencia: 'Transferência', remanejamento: 'Remanejamento', migracao: 'Migração de dados'
+};
+const SituacaoBadge = ({ situacao }: { situacao: string }) => (
+  <span className={cn(
+    "px-2.5 py-1 rounded-lg text-xs font-bold",
+    situacao === 'cursando' ? "bg-indigo-50 text-indigo-700" :
+    situacao === 'aprovado' || situacao === 'concluido' ? "bg-emerald-50 text-emerald-700" :
+    situacao === 'reprovado' || situacao === 'abandono' ? "bg-red-50 text-red-700" :
+    "bg-slate-100 text-slate-600"
+  )}>{SITUACAO_LABEL[situacao] || situacao || '-'}</span>
+);
+
+const fmtData = (v: any) => {
+  if (!v) return '-';
+  const d = new Date(String(v).length === 10 ? `${v}T12:00:00` : v);
+  return isNaN(d.getTime()) ? String(v) : d.toLocaleDateString('pt-BR');
+};
+const fmtDataHora = (v: any) => {
+  if (!v) return '-';
+  const d = new Date(v);
+  return isNaN(d.getTime()) ? String(v) : d.toLocaleString('pt-BR');
+};
+
+const RedeEnsino = () => {
+  const [ano, setAno] = useState(new Date().getFullYear());
+  const [rede, setRede] = useState<any>(null);
+  const [resumo, setResumo] = useState<any>(null);
+  const [busca, setBusca] = useState('');
+  const [resultados, setResultados] = useState<any[]>([]);
+  const [duplicados, setDuplicados] = useState<any[]>([]);
+  const [ficha, setFicha] = useState<any>(null);
+  const [aba, setAba] = useState<'escolas' | 'alunos' | 'duplicados'>('escolas');
+  const [erro, setErro] = useState('');
+
+  useEffect(() => {
+    api.get('/rede').then(r => setRede(r.data)).catch(() => {});
+    api.get('/rede/duplicados').then(r => setDuplicados(r.data)).catch(() => {});
+  }, []);
+  useEffect(() => {
+    api.get(`/rede/resumo?ano=${ano}`).then(r => { setResumo(r.data); setErro(''); })
+      .catch(e => setErro(e.response?.data?.error || 'Erro ao carregar o resumo da rede'));
+  }, [ano]);
+  useEffect(() => {
+    if (busca.trim().length < 3) { setResultados([]); return; }
+    const t = setTimeout(() => api.get(`/rede/alunos?busca=${encodeURIComponent(busca.trim())}`).then(r => setResultados(r.data)).catch(() => {}), 350);
+    return () => clearTimeout(t);
+  }, [busca]);
+
+  const abrirFicha = async (id: number) => {
+    try { setFicha((await api.get(`/rede/alunos/${id}`)).data); } catch (e: any) { alert(e.response?.data?.error || 'Erro ao abrir a ficha'); }
+  };
+  const focarEscola = (id: number) => {
+    localStorage.setItem('activeEmpresaId', String(id));
+    window.location.href = '/dashboard';
+  };
+
+  const t = resumo?.totais || {};
+  const cards = [
+    { label: 'Escolas', valor: t.escolas, cor: 'bg-indigo-50 text-indigo-700' },
+    { label: `Matrículas ${ano}`, valor: t.matriculas_ano, cor: 'bg-emerald-50 text-emerald-700' },
+    { label: 'Alunos ativos', valor: t.alunos_ativos, cor: 'bg-sky-50 text-sky-700' },
+    { label: `Turmas ${ano}`, valor: t.turmas_ano, cor: 'bg-violet-50 text-violet-700' },
+    { label: 'Transferências pendentes', valor: t.transferencias_pendentes, cor: 'bg-amber-50 text-amber-700' },
+    { label: 'Alunos sem dados do Censo', valor: t.alunos_sem_dados_censo, cor: 'bg-red-50 text-red-700' },
+  ];
+
+  return (
+    <div className="space-y-8">
+      <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
+        <div>
+          <h2 className="text-3xl font-bold text-slate-800">Rede de Ensino</h2>
+          <p className="text-slate-500 mt-1">{rede?.nome || 'Visão consolidada de todas as escolas da rede'}</p>
+        </div>
+        <div className="flex items-center gap-3">
+          <label className="text-sm font-bold text-slate-600">Ano letivo</label>
+          <select value={ano} onChange={e => setAno(parseInt(e.target.value))} className="px-4 py-2.5 rounded-xl border border-slate-200 bg-white font-bold">
+            {Array.from({ length: 6 }, (_, i) => new Date().getFullYear() + 1 - i).map(a => <option key={a} value={a}>{a}</option>)}
+          </select>
+        </div>
+      </div>
+
+      {erro && <div className="p-4 rounded-2xl bg-red-50 text-red-700 font-medium">{erro}</div>}
+
+      <div className="grid grid-cols-2 lg:grid-cols-6 gap-4">
+        {cards.map(cd => (
+          <div key={cd.label} className="bg-white p-5 rounded-3xl border border-slate-100 shadow-sm">
+            <span className={cn("inline-block px-2 py-1 rounded-lg text-[11px] font-bold mb-3", cd.cor)}>{cd.label}</span>
+            <div className="text-3xl font-bold text-slate-800">{cd.valor ?? '-'}</div>
+          </div>
+        ))}
+      </div>
+
+      <div className="flex gap-2 border-b border-slate-200">
+        {[['escolas', 'Escolas'], ['alunos', 'Cadastro único de alunos'], ['duplicados', `Possíveis duplicados (${duplicados.length})`]].map(([id, label]) => (
+          <button key={id} onClick={() => setAba(id as any)}
+            className={cn("px-6 py-3 font-bold text-sm border-b-2 -mb-px", aba === id ? "border-indigo-600 text-indigo-600" : "border-transparent text-slate-500")}>{label}</button>
+        ))}
+      </div>
+
+      {aba === 'escolas' && (
+        <div className="bg-white rounded-3xl border border-slate-100 shadow-sm overflow-x-auto">
+          <table className="w-full text-sm">
+            <thead className="bg-slate-50 text-slate-500 text-xs uppercase">
+              <tr>
+                <th className="text-left px-5 py-4">Escola</th>
+                <th className="px-3 py-4">INEP</th>
+                <th className="px-3 py-4">Matrículas</th>
+                <th className="px-3 py-4">Turmas</th>
+                <th className="px-3 py-4">Frequência</th>
+                <th className="px-3 py-4">Média</th>
+                <th className="px-3 py-4">Aprov.</th>
+                <th className="px-3 py-4">Reprov.</th>
+                <th className="px-3 py-4">Transf.</th>
+                <th className="px-3 py-4">Abandono</th>
+                <th className="px-3 py-4">Sem dados Censo</th>
+                <th className="px-3 py-4"></th>
+              </tr>
+            </thead>
+            <tbody>
+              {(resumo?.escolas || []).map((e: any) => (
+                <tr key={e.id} className="border-t border-slate-100 text-center">
+                  <td className="text-left px-5 py-4 font-bold text-slate-800">{e.nome}<div className="text-xs font-normal text-slate-400">{[e.municipio, e.localizacao].filter(Boolean).join(' · ')}</div></td>
+                  <td className="px-3 py-4 text-slate-500">{e.codigo_inep || '-'}</td>
+                  <td className="px-3 py-4 font-bold">{e.matriculas_ano}</td>
+                  <td className="px-3 py-4">{e.turmas_ano}</td>
+                  <td className={cn("px-3 py-4 font-bold", e.frequencia_media == null ? "text-slate-400" : e.frequencia_media >= 75 ? "text-emerald-600" : "text-red-600")}>{e.frequencia_media == null ? '-' : `${e.frequencia_media}%`}</td>
+                  <td className="px-3 py-4">{e.media_notas ?? '-'}</td>
+                  <td className="px-3 py-4">{e.aprovados_ano}</td>
+                  <td className="px-3 py-4">{e.reprovados_ano}</td>
+                  <td className="px-3 py-4">{e.transferidos_ano}</td>
+                  <td className="px-3 py-4">{e.abandonos_ano}</td>
+                  <td className={cn("px-3 py-4", e.alunos_sem_dados_censo > 0 && "text-red-600 font-bold")}>{e.alunos_sem_dados_censo}</td>
+                  <td className="px-3 py-4"><button onClick={() => focarEscola(e.id)} className="px-3 py-2 rounded-xl bg-indigo-50 text-indigo-700 font-bold text-xs whitespace-nowrap">Abrir escola</button></td>
+                </tr>
+              ))}
+              {resumo && resumo.escolas.length === 0 && <tr><td colSpan={12} className="p-10 text-center text-slate-400">Nenhuma escola nesta rede.</td></tr>}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {aba === 'alunos' && (
+        <div className="space-y-4">
+          <div className="relative">
+            <Search className="absolute left-4 top-1/2 -translate-y-1/2 text-slate-400" size={20} />
+            <input value={busca} onChange={e => setBusca(e.target.value)} placeholder="Buscar por nome, CPF ou código INEP em todas as escolas da rede"
+              className="w-full pl-12 pr-4 py-4 rounded-2xl border border-slate-200 bg-white outline-none focus:ring-2 focus:ring-indigo-500" />
+          </div>
+          <div className="bg-white rounded-3xl border border-slate-100 shadow-sm divide-y divide-slate-100">
+            {resultados.map(a => (
+              <button key={a.id} onClick={() => abrirFicha(a.id)} className="w-full text-left px-6 py-4 hover:bg-slate-50 flex flex-col md:flex-row md:items-center justify-between gap-2">
+                <div>
+                  <div className="font-bold text-slate-800">{a.nome}</div>
+                  <div className="text-xs text-slate-500">Nasc. {fmtData(a.data_nascimento)} · Mãe: {a.nome_mae || '-'} · CPF {a.cpf || '-'} · INEP {a.id_inep || '-'}</div>
+                </div>
+                <div className="text-sm text-slate-600"><span className="font-bold">{a.escola_nome}</span>{a.turma_nome ? ` · ${a.turma_nome}` : ''}</div>
+              </button>
+            ))}
+            {busca.trim().length >= 3 && resultados.length === 0 && <div className="p-10 text-center text-slate-400">Nenhum aluno encontrado.</div>}
+            {busca.trim().length < 3 && <div className="p-10 text-center text-slate-400">Digite pelo menos 3 caracteres.</div>}
+          </div>
+        </div>
+      )}
+
+      {aba === 'duplicados' && (
+        <div className="bg-white rounded-3xl border border-slate-100 shadow-sm overflow-x-auto">
+          <p className="px-6 pt-5 text-sm text-slate-500">Cadastros criados antes do cadastro único que parecem ser a mesma pessoa. Resolva mantendo um cadastro e transferindo o aluno, ou corrigindo o CPF digitado errado.</p>
+          <table className="w-full text-sm mt-3">
+            <thead className="bg-slate-50 text-slate-500 text-xs uppercase"><tr><th className="text-left px-6 py-3">Critério</th><th className="text-left px-3 py-3">Chave</th><th className="text-left px-3 py-3">Cadastros</th></tr></thead>
+            <tbody>
+              {duplicados.map((d, i) => (
+                <tr key={i} className="border-t border-slate-100">
+                  <td className="px-6 py-3 font-bold">{d.criterio}</td>
+                  <td className="px-3 py-3">{d.chave}</td>
+                  <td className="px-3 py-3">{String(d.alunos || '').split(' | ').map((x: string) => {
+                    const [id, ...resto] = x.split(':');
+                    return <button key={x} onClick={() => abrirFicha(parseInt(id))} className="block text-left text-indigo-700 hover:underline">{resto.join(':')}</button>;
+                  })}</td>
+                </tr>
+              ))}
+              {duplicados.length === 0 && <tr><td colSpan={3} className="p-10 text-center text-slate-400">Nenhum duplicado encontrado.</td></tr>}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {ficha && (
+        <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm z-50 flex items-center justify-center p-4" onClick={() => setFicha(null)}>
+          <div className="bg-white rounded-3xl w-full max-w-3xl max-h-[90vh] overflow-y-auto p-8" onClick={e => e.stopPropagation()}>
+            <div className="flex justify-between items-start mb-6">
+              <div>
+                <h3 className="text-2xl font-bold text-slate-800">{ficha.aluno.nome}</h3>
+                <p className="text-slate-500 text-sm">Escola atual: <b>{ficha.aluno.escola_nome}</b> · Nasc. {fmtData(ficha.aluno.data_nascimento)} · CPF {ficha.aluno.cpf || '-'} · INEP {ficha.aluno.id_inep || '-'}</p>
+              </div>
+              <button onClick={() => setFicha(null)} className="p-2 rounded-xl hover:bg-slate-100"><X size={20} /></button>
+            </div>
+            <h4 className="font-bold text-slate-700 mb-3">Vida escolar na rede</h4>
+            <table className="w-full text-sm mb-8">
+              <thead className="text-slate-500 text-xs uppercase bg-slate-50"><tr><th className="text-left p-3">Ano</th><th className="text-left p-3">Escola</th><th className="text-left p-3">Turma</th><th className="text-left p-3">Ingresso</th><th className="text-left p-3">Situação</th><th className="text-left p-3">Período</th></tr></thead>
+              <tbody>
+                {ficha.matriculas.map((m: any) => (
+                  <tr key={m.id} className="border-t border-slate-100">
+                    <td className="p-3 font-bold">{m.ano_letivo || '-'}</td><td className="p-3">{m.escola_nome}</td><td className="p-3">{m.turma_nome || '-'}</td>
+                    <td className="p-3">{TIPO_INGRESSO_LABEL[m.tipo_ingresso] || m.tipo_ingresso || '-'}</td>
+                    <td className="p-3"><SituacaoBadge situacao={m.situacao} /></td>
+                    <td className="p-3 text-slate-500">{fmtData(m.data_matricula)} – {m.data_saida ? fmtData(m.data_saida) : 'atual'}</td>
+                  </tr>
+                ))}
+                {ficha.matriculas.length === 0 && <tr><td colSpan={6} className="p-6 text-center text-slate-400">Sem matrículas registradas.</td></tr>}
+              </tbody>
+            </table>
+            <h4 className="font-bold text-slate-700 mb-3">Transferências</h4>
+            <div className="space-y-2">
+              {ficha.transferencias.map((t: any) => (
+                <div key={t.id} className="p-3 rounded-xl bg-slate-50 text-sm flex justify-between">
+                  <span>{t.origem || '-'} → {t.destino || t.escola_externa_nome || 'Fora da rede'}</span>
+                  <span className="text-slate-500">{t.status} · {fmtData(t.data_solicitacao)}</span>
+                </div>
+              ))}
+              {ficha.transferencias.length === 0 && <div className="text-sm text-slate-400">Nenhuma transferência.</div>}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
+// --- Educacenso: pendências e planilhas de conferência ---
+
+const Educacenso = () => {
+  const [dados, setDados] = useState<any>(null);
+  const [erro, setErro] = useState('');
+  const [aba, setAba] = useState<'alunos' | 'turmas' | 'funcionarios'>('alunos');
+
+  useEffect(() => {
+    api.get('/educacenso/pendencias').then(r => setDados(r.data)).catch(e => setErro(e.response?.data?.error || 'Erro ao carregar pendências'));
+  }, []);
+
+  const baixar = async (tipo: string) => {
+    try {
+      const res = await api.get(`/educacenso/exportar/${tipo}`, { responseType: 'blob' });
+      const url = URL.createObjectURL(res.data);
+      const a = document.createElement('a');
+      a.href = url; a.download = `educacenso-${tipo}.csv`; a.click();
+      URL.revokeObjectURL(url);
+    } catch { alert('Erro ao exportar'); }
+  };
+
+  const t = dados?.totais || {};
+  const lista = dados ? dados[aba] : [];
+  const linkPara: Record<string, string> = { alunos: '/alunos', turmas: '/academic', funcionarios: '/funcionarios' };
+
+  return (
+    <div className="space-y-8">
+      <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
+        <div>
+          <h2 className="text-3xl font-bold text-slate-800">Educacenso</h2>
+          <p className="text-slate-500 mt-1">Confira o que falta preencher antes de declarar o Censo Escolar.</p>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          {[['alunos', 'Alunos'], ['turmas', 'Turmas'], ['funcionarios', 'Profissionais']].map(([tipo, label]) => (
+            <button key={tipo} onClick={() => baixar(tipo)} className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-white border border-slate-200 font-bold text-sm text-slate-700 hover:bg-slate-50">
+              <Download size={16} /> Planilha de {label.toLowerCase()}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {erro && <div className="p-4 rounded-2xl bg-red-50 text-red-700 font-medium">{erro}</div>}
+
+      {dados && (
+        <>
+          <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+            <div className={cn("p-5 rounded-3xl border", dados.escola.length ? "bg-amber-50 border-amber-100" : "bg-emerald-50 border-emerald-100")}>
+              <div className="text-xs font-bold uppercase text-slate-500 mb-2">Escola</div>
+              {dados.escola.length === 0 ? <div className="font-bold text-emerald-700">Dados completos</div> :
+                <ul className="text-sm text-amber-800 list-disc ml-4">{dados.escola.map((p: string) => <li key={p}>{p}</li>)}</ul>}
+              {dados.escola.length > 0 && <Link to="/configuracoes" className="text-xs font-bold text-indigo-700 mt-2 inline-block">Completar em Configurações</Link>}
+            </div>
+            {[['alunos', 'Alunos', t.alunos_pendentes, t.alunos], ['turmas', 'Turmas', t.turmas_pendentes, t.turmas], ['funcionarios', 'Profissionais', t.funcionarios_pendentes, t.funcionarios]].map(([id, label, pend, total]: any) => (
+              <button key={id} onClick={() => setAba(id)} className={cn("p-5 rounded-3xl border text-left bg-white", aba === id ? "border-indigo-400 ring-2 ring-indigo-100" : "border-slate-100")}>
+                <div className="text-xs font-bold uppercase text-slate-500 mb-2">{label}</div>
+                <div className="text-3xl font-bold text-slate-800">{pend}<span className="text-base text-slate-400 font-medium"> de {total} com pendência</span></div>
+              </button>
+            ))}
+          </div>
+
+          <div className="bg-white rounded-3xl border border-slate-100 shadow-sm divide-y divide-slate-100">
+            {lista.map((item: any) => (
+              <div key={item.id} className="px-6 py-4 flex flex-col md:flex-row md:items-center justify-between gap-2">
+                <div className="font-bold text-slate-800">{item.nome}</div>
+                <div className="flex flex-wrap gap-1.5">
+                  {item.faltando.map((f: string) => <span key={f} className="px-2 py-1 rounded-lg bg-amber-50 text-amber-800 text-xs font-medium">{f}</span>)}
+                </div>
+              </div>
+            ))}
+            {lista.length === 0 && <div className="p-10 text-center text-emerald-600 font-bold">Nenhuma pendência aqui.</div>}
+          </div>
+          {lista.length > 0 && <Link to={linkPara[aba]} className="inline-flex items-center gap-2 text-sm font-bold text-indigo-700">Ir para o cadastro <ArrowRight size={16} /></Link>}
+          <p className="text-xs text-slate-400">As planilhas servem para conferência e para preencher o sistema Educacenso; elas não são o arquivo de migração oficial do INEP.</p>
+        </>
+      )}
+    </div>
+  );
+};
+
+// --- Registro de alterações (auditoria) ---
+
+const ROTULO_ENTIDADE: Record<string, string> = {
+  'alunos': 'Aluno', 'funcionarios': 'Funcionário', 'cursos': 'Curso', 'disciplinas': 'Disciplina', 'turmas': 'Turma', 'financeiro': 'Financeiro',
+  'comunicados': 'Comunicado', 'usuarios': 'Usuário', 'matriculas': 'Matrícula', 'notas': 'Nota', 'notas-coletivas': 'Notas (lançamento coletivo)',
+  'frequencia': 'Frequência', 'frequencia-coletiva': 'Frequência (chamada)', 'transferencias': 'Transferência', 'permissoes': 'Permissão',
+  'empresa': 'Dados da escola', 'configuracoes': 'Configurações', 'empresas': 'Escola', 'redes': 'Rede', 'professor-vinculos': 'Vínculo de professor',
+  'solicitacoes-documentos': 'Solicitação de documento', 'solicitacoes-financeiras': 'Solicitação financeira', 'change-password': 'Troca de senha', 'init-db': 'Migração do banco'
+};
+const ROTULO_ACAO: Record<string, string> = { criar: 'Criou', editar: 'Alterou', excluir: 'Excluiu', login: 'Entrou no sistema', status: 'Mudou o status', situacao: 'Mudou a situação', requisitar: 'Requisitou', 'reset-password': 'Redefiniu a senha', criar_usuario: 'Criou' };
+
+const Auditoria = () => {
+  const user = JSON.parse(localStorage.getItem('user') || '{}');
+  const visaoRede = !!user.super_admin || user.perfil === 'secretaria';
+  const [rows, setRows] = useState<any[]>([]);
+  const [filtros, setFiltros] = useState({ entidade: '', busca: '', de: '', ate: '' });
+  const [pagina, setPagina] = useState(1);
+  const [aberto, setAberto] = useState<number | null>(null);
+  const [erro, setErro] = useState('');
+
+  const carregar = async () => {
+    const p = new URLSearchParams();
+    Object.entries(filtros).forEach(([k, v]) => { if (v) p.set(k, String(v)); });
+    p.set('pagina', String(pagina));
+    if (visaoRede && localStorage.getItem('activeEmpresaId')) p.set('empresa_id', localStorage.getItem('activeEmpresaId')!);
+    try { setRows((await api.get(`/auditoria?${p.toString()}`)).data); setErro(''); }
+    catch (e: any) { setErro(e.response?.data?.error || 'Erro ao carregar'); }
+  };
+  useEffect(() => { carregar(); }, [pagina]);
+
+  const parse = (s: any) => { try { return s ? JSON.parse(s) : null; } catch { return s; } };
+  const valor = (v: any) => v === null || v === undefined || v === '' ? '(vazio)' : typeof v === 'object' ? JSON.stringify(v) : String(v);
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <h2 className="text-3xl font-bold text-slate-800">Registro de Alterações</h2>
+        <p className="text-slate-500 mt-1">Quem alterou o quê e quando{visaoRede ? ' (escola em foco)' : ''}.</p>
+      </div>
+      <div className="bg-white p-4 rounded-3xl border border-slate-100 grid grid-cols-1 md:grid-cols-5 gap-3">
+        <select value={filtros.entidade} onChange={e => setFiltros({ ...filtros, entidade: e.target.value })} className="px-4 py-3 rounded-xl border border-slate-200 bg-white">
+          <option value="">Tudo</option>
+          {Object.entries(ROTULO_ENTIDADE).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+        </select>
+        <input placeholder="Usuário" value={filtros.busca} onChange={e => setFiltros({ ...filtros, busca: e.target.value })} className="px-4 py-3 rounded-xl border border-slate-200" />
+        <input type="date" value={filtros.de} onChange={e => setFiltros({ ...filtros, de: e.target.value })} className="px-4 py-3 rounded-xl border border-slate-200" />
+        <input type="date" value={filtros.ate} onChange={e => setFiltros({ ...filtros, ate: e.target.value })} className="px-4 py-3 rounded-xl border border-slate-200" />
+        <button onClick={() => { setPagina(1); carregar(); }} className="px-4 py-3 rounded-xl bg-indigo-600 text-white font-bold flex items-center justify-center gap-2"><Filter size={16} /> Filtrar</button>
+      </div>
+      {erro && <div className="p-4 rounded-2xl bg-red-50 text-red-700 font-medium">{erro}</div>}
+      <div className="bg-white rounded-3xl border border-slate-100 shadow-sm divide-y divide-slate-100">
+        {rows.map(r => {
+          const antes = parse(r.antes); const depois = parse(r.depois);
+          const campos = antes && depois && typeof antes === 'object' && typeof depois === 'object' ? Object.keys(depois) : [];
+          return (
+            <div key={r.id} className="px-6 py-4">
+              <button className="w-full text-left flex flex-col md:flex-row md:items-center justify-between gap-2" onClick={() => setAberto(aberto === r.id ? null : r.id)}>
+                <div>
+                  <span className="font-bold text-slate-800">{r.usuario_nome || 'Sistema'}</span>
+                  <span className="text-slate-600"> {(ROTULO_ACAO[r.acao] || r.acao).toLowerCase()} </span>
+                  {r.acao !== 'login' && <span className="font-medium text-slate-800">{ROTULO_ENTIDADE[r.entidade] || r.entidade}{r.entidade_id ? ` #${r.entidade_id}` : ''}</span>}
+                  {r.status_http >= 400 && <span className="ml-2 px-2 py-0.5 rounded-lg bg-red-50 text-red-700 text-xs font-bold">recusado ({r.status_http})</span>}
+                  {campos.length > 0 && <div className="text-xs text-slate-500 mt-1">Campos: {campos.join(', ')}</div>}
+                </div>
+                <div className="text-xs text-slate-500 whitespace-nowrap">{visaoRede && r.escola_nome ? `${r.escola_nome} · ` : ''}{fmtDataHora(r.criado_em)}</div>
+              </button>
+              {aberto === r.id && (
+                <div className="mt-3 p-4 rounded-2xl bg-slate-50 text-xs space-y-2 overflow-x-auto">
+                  {campos.length > 0 ? campos.map(k => (
+                    <div key={k}><b>{k}:</b> <span className="text-red-700 line-through">{valor(antes[k])}</span> → <span className="text-emerald-700">{valor(depois[k])}</span></div>
+                  )) : (
+                    <>
+                      {antes && <div><b>Antes:</b> <pre className="whitespace-pre-wrap">{JSON.stringify(antes, null, 2)}</pre></div>}
+                      {depois && <div><b>Enviado:</b> <pre className="whitespace-pre-wrap">{JSON.stringify(depois, null, 2)}</pre></div>}
+                      {!antes && !depois && <div>Sem detalhes.</div>}
+                    </>
+                  )}
+                  <div className="text-slate-400">{r.metodo} {r.rota} · perfil {r.perfil || '-'}{r.ip ? ` · IP ${r.ip}` : ''}</div>
+                </div>
+              )}
+            </div>
+          );
+        })}
+        {rows.length === 0 && !erro && <div className="p-10 text-center text-slate-400">Nenhum registro.</div>}
+      </div>
+      <div className="flex justify-between">
+        <button disabled={pagina === 1} onClick={() => setPagina(p => p - 1)} className="px-4 py-2 rounded-xl border border-slate-200 bg-white font-bold disabled:opacity-40">Anteriores</button>
+        <span className="text-sm text-slate-500 self-center">Página {pagina}</span>
+        <button disabled={rows.length < 100} onClick={() => setPagina(p => p + 1)} className="px-4 py-2 rounded-xl border border-slate-200 bg-white font-bold disabled:opacity-40">Mais antigos</button>
+      </div>
+    </div>
+  );
+};
+
+// --- Histórico de matrículas do aluno (usado na tela de Alunos) ---
+
+const HistoricoMatriculas = ({ aluno, onClose, onChange }: { aluno: any; onClose: () => void; onChange: () => void }) => {
+  const [rows, setRows] = useState<any[]>([]);
+  const user = JSON.parse(localStorage.getItem('user') || '{}');
+  const empresaAtual = parseInt(localStorage.getItem('activeEmpresaId') || user.empresa_id);
+  const carregar = () => api.get(`/alunos/${aluno.id}/matriculas`).then(r => setRows(r.data)).catch(() => {});
+  useEffect(() => { carregar(); }, [aluno.id]);
+
+  const mudar = async (m: any, situacao: string) => {
+    if (!situacao || situacao === m.situacao) return;
+    if (!confirm(`Alterar a situação da matrícula ${m.ano_letivo || ''} para "${SITUACAO_LABEL[situacao]}"?`)) return;
+    try {
+      await api.post(`/matriculas/${m.id}/situacao`, { situacao });
+      carregar(); onChange();
+    } catch (e: any) { alert(e.response?.data?.error || 'Erro ao alterar a situação'); }
+  };
+
+  return (
+    <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm z-50 flex items-center justify-center p-4" onClick={onClose}>
+      <div className="bg-white rounded-3xl w-full max-w-3xl max-h-[90vh] overflow-y-auto p-8" onClick={e => e.stopPropagation()}>
+        <div className="flex justify-between items-start mb-6">
+          <div>
+            <h3 className="text-2xl font-bold text-slate-800">Vida escolar</h3>
+            <p className="text-slate-500 text-sm">{aluno.nome}</p>
+          </div>
+          <button onClick={onClose} className="p-2 rounded-xl hover:bg-slate-100"><X size={20} /></button>
+        </div>
+        <table className="w-full text-sm">
+          <thead className="text-slate-500 text-xs uppercase bg-slate-50"><tr><th className="text-left p-3">Ano</th><th className="text-left p-3">Escola</th><th className="text-left p-3">Turma</th><th className="text-left p-3">Ingresso</th><th className="text-left p-3">Situação</th></tr></thead>
+          <tbody>
+            {rows.map(m => (
+              <tr key={m.id} className="border-t border-slate-100">
+                <td className="p-3 font-bold">{m.ano_letivo || '-'}</td>
+                <td className="p-3">{m.escola_nome}</td>
+                <td className="p-3">{m.turma_nome || '-'}</td>
+                <td className="p-3">{TIPO_INGRESSO_LABEL[m.tipo_ingresso] || m.tipo_ingresso || '-'}<div className="text-xs text-slate-400">{fmtData(m.data_matricula)}{m.data_saida ? ` – ${fmtData(m.data_saida)}` : ''}</div></td>
+                <td className="p-3">
+                  {m.empresa_id === empresaAtual ? (
+                    <select value={m.situacao} onChange={e => mudar(m, e.target.value)} className="px-3 py-2 rounded-xl border border-slate-200 bg-white text-sm font-bold">
+                      {Object.entries(SITUACAO_LABEL).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+                    </select>
+                  ) : <SituacaoBadge situacao={m.situacao} />}
+                </td>
+              </tr>
+            ))}
+            {rows.length === 0 && <tr><td colSpan={5} className="p-6 text-center text-slate-400">Sem matrículas. Escolha uma turma no cadastro do aluno para matriculá-lo.</td></tr>}
+          </tbody>
+        </table>
+        <p className="text-xs text-slate-400 mt-4">Ao fim do ano letivo, registre a situação final (aprovado, reprovado...). Mudar o aluno para uma turma de outro ano cria a rematrícula.</p>
+      </div>
+    </div>
+  );
+};
+
 const ProtectedRoute = ({ children }: { children: React.ReactNode }) => {
   const token = localStorage.getItem('token');
   if (!token) return <Navigate to="/login" />;
@@ -7731,6 +8341,9 @@ export default function App() {
         <Route path="/controle-acesso" element={<ProtectedRoute><ControleAcesso addToast={addToast} /></ProtectedRoute>} />
         <Route path="/configuracoes" element={<ProtectedRoute><Settings /></ProtectedRoute>} />
         <Route path="/boletim/:alunoId" element={<ProtectedRoute><Boletim /></ProtectedRoute>} />
+        <Route path="/rede" element={<ProtectedRoute><RedeEnsino /></ProtectedRoute>} />
+        <Route path="/educacenso" element={<ProtectedRoute><Educacenso /></ProtectedRoute>} />
+        <Route path="/auditoria" element={<ProtectedRoute><Auditoria /></ProtectedRoute>} />
         <Route path="/" element={<Navigate to="/dashboard" />} />
       </Routes>
       </div>
