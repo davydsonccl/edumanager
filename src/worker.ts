@@ -709,7 +709,9 @@ CREATE TABLE IF NOT EXISTS solicitacoes_financeiras (
   observacao TEXT
 );
 `;
-    const queries = schema.split(';').map(q => q.trim()).filter(q => q.length > 0);
+    // Remove comentários e envia cada CREATE em uma linha: o exec do D1 separa comandos por quebra de linha,
+    // e um comentário "--" no meio da tabela fazia a criação falhar sem aviso (a tabela transferencias nunca era criada).
+    const queries = schema.replace(/--[^\n]*/g, '').split(';').map(q => q.replace(/\s+/g, ' ').trim()).filter(q => q.length > 0);
     
     for (const q of queries) {
       try {
@@ -755,6 +757,10 @@ CREATE TABLE IF NOT EXISTS solicitacoes_financeiras (
       "ALTER TABLE usuarios ADD COLUMN reset_token TEXT",
       "ALTER TABLE usuarios ADD COLUMN reset_token_expires DATETIME",
       "CREATE TABLE IF NOT EXISTS professor_vinculos (id INTEGER PRIMARY KEY AUTOINCREMENT, empresa_id INTEGER, funcionario_id INTEGER, disciplina_id INTEGER, turma_id INTEGER)",
+      // Bancos antigos não tinham estas colunas (o login e a autenticação dependem delas)
+      "ALTER TABLE usuarios ADD COLUMN status TEXT DEFAULT 'ativo'",
+      "ALTER TABLE alunos ADD COLUMN status TEXT DEFAULT 'ativo'",
+      "ALTER TABLE funcionarios ADD COLUMN status TEXT DEFAULT 'ativo'",
       // Segurança
       "ALTER TABLE usuarios ADD COLUMN token_version INTEGER DEFAULT 0",
       "ALTER TABLE usuarios ADD COLUMN reset_attempts INTEGER DEFAULT 0",
