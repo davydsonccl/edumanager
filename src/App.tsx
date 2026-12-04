@@ -82,6 +82,11 @@ import api from './lib/api';
 import { clsx, type ClassValue } from 'clsx';
 import { twMerge } from 'tailwind-merge';
 
+// Escapa texto antes de montar HTML de impressão (evita XSS com nomes/endereços cadastrados)
+function escHtml(value: unknown): string {
+  return String(value ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch] as string));
+}
+
 function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
 }
@@ -371,6 +376,10 @@ const Login = ({ addToast }: { addToast: (m: string, t?: any) => void }) => {
       addToast('As senhas não coincidem', 'error');
       return;
     }
+    if (novaSenha.length < 8) {
+      addToast('A senha deve ter pelo menos 8 caracteres', 'error');
+      return;
+    }
     setLoading(true);
     try {
       await api.post('/reset-password-with-code', { email: forgotEmail, code: resetCode, novaSenha });
@@ -418,19 +427,19 @@ const Login = ({ addToast }: { addToast: (m: string, t?: any) => void }) => {
       addToast('As senhas não coincidem', 'error');
       return;
     }
-    if (novaSenha.length < 6) {
-      addToast('A senha deve ter pelo menos 6 caracteres', 'error');
+    if (novaSenha.length < 8) {
+      addToast('A senha deve ter pelo menos 8 caracteres', 'error');
       return;
     }
     setLoading(true);
     try {
       const token = localStorage.getItem('tempToken');
-      await axios.post('/api/change-password', { novaSenha }, {
+      const res = await axios.post('/api/change-password', { novaSenha }, {
         headers: { Authorization: `Bearer ${token}` }
       });
       const user = JSON.parse(localStorage.getItem('tempUser') || '{}');
       user.primeiro_acesso = false;
-      localStorage.setItem('token', token!);
+      localStorage.setItem('token', res.data?.token || token!);
       localStorage.setItem('user', JSON.stringify(user));
       localStorage.removeItem('tempToken');
       localStorage.removeItem('tempUser');
@@ -2818,7 +2827,7 @@ const Relatorios = () => {
     printWindow.document.write(`
       <html>
         <head>
-          <title>${title}</title>
+          <title>${escHtml(title)}</title>
           <style>
             body { font-family: sans-serif; padding: 20px; }
             table { width: 100%; border-collapse: collapse; margin-top: 20px; }
@@ -2830,8 +2839,8 @@ const Relatorios = () => {
         </head>
         <body>
           <div class="header">
-            <h1>Relatório: ${title}</h1>
-            <p>Gerado em: ${new Date().toLocaleString('pt-BR')}</p>
+            <h1>Relatório: ${escHtml(title)}</h1>
+            <p>Gerado em: ${escHtml(new Date().toLocaleString('pt-BR'))}</p>
           </div>
           ${printContent.innerHTML}
           <script>window.print();</script>
@@ -3549,6 +3558,8 @@ const Settings = () => {
               <input 
                 type="password" 
                 value={empresa.smtp_pass || ''} 
+                placeholder={empresa.smtp_pass_configurada ? 'Senha salva. Deixe em branco para manter' : ''}
+                autoComplete="new-password"
                 onChange={(e) => setEmpresa({...empresa, smtp_pass: e.target.value})}
                 className="w-full px-4 py-3 rounded-xl border border-slate-200 outline-none focus:ring-2 focus:ring-indigo-500" 
               />
@@ -3746,7 +3757,7 @@ const Alunos = () => {
     const html = `
       <html>
         <head>
-          <title>Ficha de Matrícula - ${aluno.nome}</title>
+          <title>Ficha de Matrícula - ${escHtml(aluno.nome)}</title>
           <style>
             body { font-family: sans-serif; padding: 40px; color: #333; }
             .header { text-align: center; border-bottom: 2px solid #eee; padding-bottom: 20px; margin-bottom: 30px; }
@@ -3762,36 +3773,36 @@ const Alunos = () => {
         </head>
         <body>
           <div class="header">
-            <h1 style="margin:0; color: #1e293b;">${escolaAtual?.nome || 'FICHA DE MATRÍCULA'}</h1>
-            <p style="margin:5px 0; color: #64748b;">Ano Letivo: ${new Date().getFullYear()}</p>
+            <h1 style="margin:0; color: #1e293b;">${escHtml(escolaAtual?.nome || 'FICHA DE MATRÍCULA')}</h1>
+            <p style="margin:5px 0; color: #64748b;">Ano Letivo: ${escHtml(new Date().getFullYear())}</p>
           </div>
           
           <div class="section">
             <div class="section-title">DADOS DO ALUNO</div>
             <div class="grid">
-              <div class="field"><span class="label">Nome</span><span class="value">${aluno.nome}</span></div>
-              <div class="field"><span class="label">CPF</span><span class="value">${aluno.cpf}</span></div>
-              <div class="field"><span class="label">RG</span><span class="value">${aluno.rg || '---'}</span></div>
-              <div class="field"><span class="label">Nascimento</span><span class="value">${new Date(aluno.data_nascimento).toLocaleDateString('pt-BR')}</span></div>
-              <div class="field"><span class="label">Turma</span><span class="value">${aluno.turma_nome || 'A definir'}</span></div>
-              <div class="field"><span class="label">E-mail</span><span class="value">${aluno.email || '---'}</span></div>
+              <div class="field"><span class="label">Nome</span><span class="value">${escHtml(aluno.nome)}</span></div>
+              <div class="field"><span class="label">CPF</span><span class="value">${escHtml(aluno.cpf)}</span></div>
+              <div class="field"><span class="label">RG</span><span class="value">${escHtml(aluno.rg || '---')}</span></div>
+              <div class="field"><span class="label">Nascimento</span><span class="value">${escHtml(new Date(aluno.data_nascimento).toLocaleDateString('pt-BR'))}</span></div>
+              <div class="field"><span class="label">Turma</span><span class="value">${escHtml(aluno.turma_nome || 'A definir')}</span></div>
+              <div class="field"><span class="label">E-mail</span><span class="value">${escHtml(aluno.email || '---')}</span></div>
             </div>
           </div>
 
           <div class="section">
             <div class="section-title">FILIAÇÃO E RESPONSÁVEIS</div>
             <div class="grid">
-              <div class="field"><span class="label">Mãe</span><span class="value">${aluno.nome_mae || '---'}</span></div>
-              <div class="field"><span class="label">Pai</span><span class="value">${aluno.nome_pai || '---'}</span></div>
-              <div class="field"><span class="label">Responsável Legal</span><span class="value">${aluno.responsavel_legal || '---'}</span></div>
-              <div class="field"><span class="label">Contato</span><span class="value">${aluno.whatsapp_responsavel || aluno.telefone || '---'}</span></div>
+              <div class="field"><span class="label">Mãe</span><span class="value">${escHtml(aluno.nome_mae || '---')}</span></div>
+              <div class="field"><span class="label">Pai</span><span class="value">${escHtml(aluno.nome_pai || '---')}</span></div>
+              <div class="field"><span class="label">Responsável Legal</span><span class="value">${escHtml(aluno.responsavel_legal || '---')}</span></div>
+              <div class="field"><span class="label">Contato</span><span class="value">${escHtml(aluno.whatsapp_responsavel || aluno.telefone || '---')}</span></div>
             </div>
           </div>
 
           <div class="section">
             <div class="section-title">ENDEREÇO</div>
-            <div class="field"><span class="label">Logradouro</span><span class="value">${aluno.endereco}, ${aluno.numero} - ${aluno.bairro}</span></div>
-            <div class="field"><span class="label">Cidade/UF</span><span class="value">${aluno.cidade} - ${aluno.estado} | CEP: ${aluno.cep}</span></div>
+            <div class="field"><span class="label">Logradouro</span><span class="value">${escHtml(aluno.endereco)}, ${escHtml(aluno.numero)} - ${escHtml(aluno.bairro)}</span></div>
+            <div class="field"><span class="label">Cidade/UF</span><span class="value">${escHtml(aluno.cidade)} - ${escHtml(aluno.estado)} | CEP: ${escHtml(aluno.cep)}</span></div>
           </div>
 
           <div class="footer">
@@ -3812,7 +3823,7 @@ const Alunos = () => {
     const html = `
       <html>
         <head>
-          <title>Declaração de Escolaridade - ${aluno.nome}</title>
+          <title>Declaração de Escolaridade - ${escHtml(aluno.nome)}</title>
           <style>
             body { font-family: serif; padding: 80px; line-height: 1.8; text-align: justify; }
             .header { text-align: center; margin-bottom: 60px; }
@@ -3823,17 +3834,17 @@ const Alunos = () => {
         </head>
         <body>
           <div class="header">
-            <h1 style="margin:0;">${escolaAtual?.nome || 'INSTITUIÇÃO DE ENSINO'}</h1>
-            <p>${escolaAtual?.endereco || ''}</p>
+            <h1 style="margin:0;">${escHtml(escolaAtual?.nome || 'INSTITUIÇÃO DE ENSINO')}</h1>
+            <p>${escHtml(escolaAtual?.endereco || '')}</p>
           </div>
           
           <span class="title">DECLARAÇÃO DE ESCOLARIDADE</span>
           
-          <p>Declaramos para os devidos fins que o(a) aluno(a) <b>${aluno.nome}</b>, portador(a) do CPF nº <b>${aluno.cpf}</b>, encontra-se regularmente matriculado(a) nesta unidade de ensino, cursando a turma <b>${aluno.turma_nome || '---'}</b> no ano letivo de ${new Date().getFullYear()}.</p>
+          <p>Declaramos para os devidos fins que o(a) aluno(a) <b>${escHtml(aluno.nome)}</b>, portador(a) do CPF nº <b>${escHtml(aluno.cpf)}</b>, encontra-se regularmente matriculado(a) nesta unidade de ensino, cursando a turma <b>${escHtml(aluno.turma_nome || '---')}</b> no ano letivo de ${escHtml(new Date().getFullYear())}.</p>
           
           <p>Por ser verdade, firmamos a presente declaração.</p>
           
-          <p style="text-align: right; margin-top: 50px;">${aluno.cidade || 'Local'}, ${new Date().toLocaleDateString('pt-BR', { day: 'numeric', month: 'long', year: 'numeric' })}.</p>
+          <p style="text-align: right; margin-top: 50px;">${escHtml(aluno.cidade || 'Local')}, ${escHtml(new Date().toLocaleDateString('pt-BR', { day: 'numeric', month: 'long', year: 'numeric' }))}.</p>
 
           <div class="footer">
             <div class="sig">Secretaria Escolar / Direção</div>
@@ -4843,7 +4854,7 @@ const Funcionarios = () => {
     const html = `
       <html>
         <head>
-          <title>Declaração de Vínculo - ${f.nome}</title>
+          <title>Declaração de Vínculo - ${escHtml(f.nome)}</title>
           <style>
             body { font-family: serif; padding: 80px; line-height: 1.8; text-align: justify; }
             .header { text-align: center; margin-bottom: 60px; }
@@ -4854,19 +4865,19 @@ const Funcionarios = () => {
         </head>
         <body>
           <div class="header">
-            <h1 style="margin:0;">${escolaAtual?.nome || 'INSTITUIÇÃO DE ENSINO'}</h1>
-            <p>${escolaAtual?.endereco || ''}</p>
+            <h1 style="margin:0;">${escHtml(escolaAtual?.nome || 'INSTITUIÇÃO DE ENSINO')}</h1>
+            <p>${escHtml(escolaAtual?.endereco || '')}</p>
           </div>
           
           <span class="title">DECLARAÇÃO DE VÍNCULO EMPREGATÍCIO</span>
           
-          <p>Declaramos para os devidos fins que o(a) Sr(a). <b>${f.nome}</b>, portador(a) do CPF nº <b>${f.cpf}</b>, possui vínculo profissional com esta instituição de ensino, exercendo atualmente o cargo de <b>${f.cargo}</b>.</p>
+          <p>Declaramos para os devidos fins que o(a) Sr(a). <b>${escHtml(f.nome)}</b>, portador(a) do CPF nº <b>${escHtml(f.cpf)}</b>, possui vínculo profissional com esta instituição de ensino, exercendo atualmente o cargo de <b>${escHtml(f.cargo)}</b>.</p>
           
-          <p>O referido colaborador encontra-se em pleno exercício de suas atividades profissionais desde ${f.data_admissao ? new Date(f.data_admissao).toLocaleDateString('pt-BR') : 'a data de sua admissão'}.</p>
+          <p>O referido colaborador encontra-se em pleno exercício de suas atividades profissionais desde ${escHtml(f.data_admissao ? new Date(f.data_admissao).toLocaleDateString('pt-BR') : 'a data de sua admissão')}.</p>
           
           <p>Por ser verdade, firmamos a presente declaração.</p>
           
-          <p style="text-align: right; margin-top: 50px;">${f.cidade || 'Local'}, ${new Date().toLocaleDateString('pt-BR', { day: 'numeric', month: 'long', year: 'numeric' })}.</p>
+          <p style="text-align: right; margin-top: 50px;">${escHtml(f.cidade || 'Local')}, ${escHtml(new Date().toLocaleDateString('pt-BR', { day: 'numeric', month: 'long', year: 'numeric' }))}.</p>
 
           <div class="footer">
             <div class="sig">Direção / Recursos Humanos</div>
@@ -5406,8 +5417,8 @@ const ControleAcesso = ({ addToast }: { addToast: (m: string, t?: any) => void }
       return;
     }
     
-    if (!newPassword || newPassword.length < 6) {
-      addToast('A senha deve ter pelo menos 6 caracteres', 'error');
+    if (!newPassword || newPassword.length < 8) {
+      addToast('A senha deve ter pelo menos 8 caracteres', 'error');
       return;
     }
 
@@ -5700,7 +5711,7 @@ const ControleAcesso = ({ addToast }: { addToast: (m: string, t?: any) => void }
                 </div>
                 <button
                   onClick={handleResetPassword}
-                  disabled={loading || newPassword.length < 6}
+                  disabled={loading || newPassword.length < 8}
                   className="w-full bg-amber-500 text-white py-3 rounded-xl font-bold shadow-lg shadow-amber-100 hover:bg-amber-600 transition-all disabled:opacity-50"
                 >
                   {loading ? 'Processando...' : 'Confirmar Reset de Senha'}
@@ -7194,22 +7205,22 @@ const Transferencias = () => {
         </head>
         <body>
           <div class="header">
-            <h1>${escolaAtual?.nome || 'ESCOLA'}</h1>
-            <p>${escolaAtual?.endereco || ''} - Tel: ${escolaAtual?.telefone || ''}</p>
+            <h1>${escHtml(escolaAtual?.nome || 'ESCOLA')}</h1>
+            <p>${escHtml(escolaAtual?.endereco || '')} - Tel: ${escHtml(escolaAtual?.telefone || '')}</p>
             <hr/>
             <h2>DECLARAÇÃO DE TRANSFERÊNCIA</h2>
           </div>
           <div class="content">
-            <p>Declaramos para os devidos fins que o(a) aluno(a) <b>${t.aluno_nome}</b>, está em processo de transferência desta unidade escolar para a instituição <b>${t.tipo === 'interna' ? t.escola_destino_nome : t.escola_externa_nome}</b>.</p>
+            <p>Declaramos para os devidos fins que o(a) aluno(a) <b>${escHtml(t.aluno_nome)}</b>, está em processo de transferência desta unidade escolar para a instituição <b>${escHtml(t.tipo === 'interna' ? t.escola_destino_nome : t.escola_externa_nome)}</b>.</p>
             <p>O referido aluno encontra-se com sua documentação regularizada e apto para prosseguir seus estudos na instituição de destino.</p>
-            <p>Motivo da transferência: ${t.motivo || 'Não informado'}</p>
+            <p>Motivo da transferência: ${escHtml(t.motivo || 'Não informado')}</p>
             <br/>
-            <p>Local e data: ${new Date().toLocaleDateString('pt-BR')}</p>
+            <p>Local e data: ${escHtml(new Date().toLocaleDateString('pt-BR'))}</p>
           </div>
           <div class="footer">
             <div class="signature">
               <p>Direção / Secretaria Escolar</p>
-              <p>${escolaAtual?.nome || ''}</p>
+              <p>${escHtml(escolaAtual?.nome || '')}</p>
             </div>
           </div>
           <script>window.print();</script>
@@ -7696,10 +7707,6 @@ export default function App() {
     }, 5000);
   };
 
-  useEffect(() => {
-    // Initialize database
-    api.post('/init-db').catch(console.error);
-  }, []);
 
   return (
     <BrowserRouter>
